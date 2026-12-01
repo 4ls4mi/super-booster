@@ -131,6 +131,7 @@ public:
     Q_INVOKABLE void hideMainWindow();
     Q_INVOKABLE void togglePopup();
     Q_INVOKABLE void quitApp();
+    void prepareForSessionEnd();
     void notifyUpdate(const QString& version);
 
 signals:
@@ -170,6 +171,10 @@ private:
     void startEngine();
     void setEngineState(bool active, bool starting);
     bool engineRequested() const { return m_engineActive || m_engineStarting; }
+    bool pauseEngine();
+    bool uiVisible() const;
+    void applyDevicesJson(const QByteArray& json);
+    void applySessionsJson(const QByteArray& json);
     void setupTray();
     void updateTrayIcon();
     QIcon buildSpeakerIcon(bool active);
@@ -226,6 +231,15 @@ private:
     QTimer m_meterTimer;
     QTimer m_sessionTimer;
     QTimer m_saveDebounce;
+    QTimer m_trayRetryTimer;
+    int m_trayRetryCount = 0;
+    // The user's intent to keep boosting, kept apart from the live engine state
+    // so a transient failure never turns the saved setting off.
+    bool m_wantBoost = false;
+    bool m_sessionEnding = false;
+    bool m_pollInFlight = false;
+    QElapsedTimer m_retryClock;
+    int m_retryDelayMs = 2000;
     bool m_hasWindowPosition = false;
     int m_winX = -1;
     int m_winY = -1;

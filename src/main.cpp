@@ -11,6 +11,8 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QImage>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -85,8 +87,37 @@ int main(int argc, char* argv[]) {
     const bool screenshotMode = !screenshotPath.isEmpty() || verifyLayout;
     app.setQuitOnLastWindowClosed(screenshotMode);
 
+    // Only one copy may run: a second launch just asks the first to show itself.
+    QLocalServer instanceServer;
+    if (!screenshotMode) {
+        const QString instanceName = QStringLiteral("SuperBoosterAudio-") + qEnvironmentVariable("USERNAME");
+        QLocalSocket probe;
+        probe.connectToServer(instanceName);
+        if (probe.waitForConnected(300)) {
+            probe.write(startMinimized ? "ping" : "show");
+            probe.flush();
+            if (probe.waitForReadyRead(1500) && probe.readAll().startsWith("ok")) return 0;
+        }
+        QLocalServer::removeServer(instanceName);
+        instanceServer.listen(instanceName);
+    }
+
     WinWindowHelper winHelper;
     AppBackend backend(&winHelper, screenshotMode, nullptr, verificationSettingsPath);
+    QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, [&instanceServer, &backend]() {
+        while (QLocalSocket* client = instanceServer.nextPendingConnection()) {
+            QObject::connect(client, &QLocalSocket::readyRead, client, [client, &backend]() {
+                if (client->readAll().contains("show")) backend.showMainWindow();
+                client->write("ok");
+                client->flush();
+                client->disconnectFromServer();
+            });
+            QObject::connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
+        }
+    });
+    QObject::connect(&app, &QGuiApplication::commitDataRequest, &backend, &AppBackend::prepareForSessionEnd,
+                     Qt::DirectConnection);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &instanceServer, &QLocalServer::close);
     Updater updater;
     QObject::connect(&updater, &Updater::installReady, &backend, &AppBackend::quitApp);
     QObject::connect(&updater, &Updater::nativeNotificationRequested, &backend, &AppBackend::notifyUpdate);

@@ -105,19 +105,28 @@ impl SharedAudioState {
 
 /// Real-time audio DSP processor (no heap allocations during processing).
 pub struct DspProcessor {
-    sample_rate: f32,
     lp_l: f32,
     lp_r: f32,
     env_gain: f32,
     smoothed_gain: f32,
     band_phases: [f32; SPECTRUM_BANDS],
     band_energies: [f32; SPECTRUM_BANDS],
+    band_steps: [f32; SPECTRUM_BANDS],
+    bass_alpha: f32,
 }
 
 impl DspProcessor {
     pub fn new(sample_rate: u32) -> Self {
+        let rate = (sample_rate.max(8000)) as f32;
+        // Exponentially spaced centre frequencies (45 Hz .. 12 kHz), computed once.
+        let band_steps = std::array::from_fn(|b| {
+            let t = b as f32 / (SPECTRUM_BANDS - 1) as f32;
+            let freq = 45.0 * (260.0_f32).powf(t);
+            4.0 * 2.0 * std::f32::consts::PI * freq / rate
+        });
         Self {
-            sample_rate: (sample_rate.max(8000)) as f32,
+            band_steps,
+            bass_alpha: (2.0 * std::f32::consts::PI * 115.0 / rate).min(0.45),
             lp_l: 0.0,
             lp_r: 0.0,
             env_gain: 1.0,
@@ -131,7 +140,7 @@ impl DspProcessor {
     #[inline]
     fn shape_sample(&mut self, x: f32, target_gain: f32, super_boost: bool, limiter: bool, bass: f32, is_left: bool) -> (f32, f32) {
         // 1-pole low-pass ~115 Hz for bass enhancement
-        let alpha = (2.0 * std::f32::consts::PI * 115.0 / self.sample_rate).min(0.45);
+        let alpha = self.bass_alpha;
         let lp = if is_left {
             self.lp_l += alpha * (x - self.lp_l);
             self.lp_l
@@ -228,11 +237,11 @@ impl DspProcessor {
             if (f & 3) == 0 {
                 let mono = (l + r) * 0.5;
                 for b in 0..SPECTRUM_BANDS {
-                    // Exponentially spaced center freqs 45Hz .. 12kHz
-                    let t = b as f32 / (SPECTRUM_BANDS - 1) as f32;
-                    let freq = 45.0 * (260.0_f32).powf(t);
-                    let step = 4.0 * 2.0 * std::f32::consts::PI * freq / self.sample_rate;
-                    self.band_phases[b] = (self.band_phases[b] + step) % (2.0 * std::f32::consts::PI);
+                    let mut phase = self.band_phases[b] + self.band_steps[b];
+                    if phase >= std::f32::consts::TAU {
+                        phase -= std::f32::consts::TAU;
+                    }
+                    self.band_phases[b] = phase;
                     let proj = (mono * self.band_phases[b].sin()).abs();
                     self.band_energies[b] += proj;
                 }

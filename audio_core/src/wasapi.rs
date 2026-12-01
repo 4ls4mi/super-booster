@@ -25,7 +25,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, OpenProcess,
+    QueryFullProcessImageNameW, WaitForSingleObject,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
@@ -444,6 +445,25 @@ fn stereo_float_format(sample_rate: u32) -> WAVEFORMATEX {
     }
 }
 
+/// Registers the calling thread with the Multimedia Class Scheduler so the
+/// audio loop keeps its timing while games or other apps load the CPU.
+struct MmcssGuard(Option<windows::Win32::Foundation::HANDLE>);
+impl MmcssGuard {
+    fn new() -> Self {
+        let mut task_index = 0u32;
+        let name: Vec<u16> = "Pro Audio".encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut task_index) };
+        Self(handle.ok())
+    }
+}
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            unsafe { let _ = AvRevertMmThreadCharacteristics(handle); }
+        }
+    }
+}
+
 pub fn run_engine_loop(
     state: Arc<SharedAudioState>,
     status_msg: Arc<Mutex<String>>,
@@ -452,6 +472,7 @@ pub fn run_engine_loop(
     out_device_id: String,
 ) {
     let _com = ComGuard::new();
+    let _mmcss = MmcssGuard::new();
     let set_status = |msg: &str| {
         if let Ok(mut g) = status_msg.lock() {
             *g = msg.to_string();

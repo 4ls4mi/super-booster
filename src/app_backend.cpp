@@ -18,6 +18,7 @@
 #include <QPolygonF>
 #include <QQuickWindow>
 #include <QSaveFile>
+#include <QThreadPool>
 #include <QScreen>
 #include <QSystemTrayIcon>
 #include <QtMath>
@@ -57,7 +58,8 @@ AppBackend::AppBackend(WinWindowHelper* winHelper, bool screenshotMode, QObject*
 
     loadSettings();
     const auto recovery = m_screenshotMode ? WindowsAudioRoute::Recovery::None : m_windowsRoute.recover();
-    const bool resumeBoost = m_engineActive && recovery == WindowsAudioRoute::Recovery::None;
+    m_wantBoost = m_engineActive;
+    const bool resumeBoost = m_wantBoost && recovery != WindowsAudioRoute::Recovery::Unavailable;
     m_engineActive = false;
     refreshDevices();
     if (m_directMode && m_selectedSourceDevice.isEmpty() &&
@@ -94,6 +96,17 @@ AppBackend::AppBackend(WinWindowHelper* winHelper, bool screenshotMode, QObject*
         connect(m_winHelper, &WinWindowHelper::hotkeyToggleBoost, this, &AppBackend::toggleEngine);
     }
 
+    m_trayRetryTimer.setInterval(2000);
+    connect(&m_trayRetryTimer, &QTimer::timeout, this, [this]() {
+        ++m_trayRetryCount;
+        setupTray();
+        if (m_trayIcon) return;
+        if (m_trayRetryCount >= 30) {
+            // The tray never appeared; make sure a minimized start is not invisible.
+            m_trayRetryTimer.stop();
+            if (m_mainWindow && !m_mainWindow->isVisible()) showMainWindow();
+        }
+    });
     if (!m_screenshotMode) {
         setupTray();
     }
@@ -231,7 +244,7 @@ void AppBackend::saveSettings() {
     obj["output_selection_saved"] = true;
     obj["volume"] = m_volume;
     obj["autostart"] = m_autostart;
-    obj["engine_active"] = engineRequested();
+    obj["engine_active"] = m_wantBoost || engineRequested();
     obj["direct_mode"] = m_directMode;
     obj["super_boost"] = m_superBoost;
     obj["limiter_enabled"] = m_limiterEnabled;
@@ -376,7 +389,8 @@ void AppBackend::setSelectedSourceDevice(const QString& id) {
 }
 
 void AppBackend::startEngine() {
-    if (engineRequested() && !stopEngine()) return;
+    if (engineRequested() && !pauseEngine()) return;
+    m_wantBoost = true;
     if (m_directMode && m_selectedSourceDevice == DIGITAL_SOURCE &&
         m_windowsRoute.recover() == WindowsAudioRoute::Recovery::Unavailable) {
         m_statusMessage = QStringLiteral("Windows playback could not be restored. Close other copies of Super Booster and check Windows Sound settings.");
@@ -414,11 +428,17 @@ void AppBackend::startEngine() {
     }
 
     setEngineState(false, starting);
+    if (starting) m_meterTimer.setInterval(33);
     emit statusMessageChanged();
     m_saveDebounce.start();
 }
 
 bool AppBackend::stopEngine() {
+    m_wantBoost = false;
+    return pauseEngine();
+}
+
+bool AppBackend::pauseEngine() {
     const bool usedDigitalRoute = m_windowsRoute.active();
     const bool restored = m_windowsRoute.stop();
     m_pendingDigitalSource.clear();
@@ -453,6 +473,10 @@ void AppBackend::setEngineState(bool active, bool starting) {
     const bool startingChanged = m_engineStarting != starting;
     m_engineActive = active;
     m_engineStarting = starting;
+    if (active) {
+        m_retryDelayMs = 2000;
+        m_retryClock.invalidate();
+    }
     if (activeChanged || startingChanged) updateTrayIcon();
     if (activeChanged) emit engineActiveChanged();
     if (startingChanged) emit engineStartingChanged();
@@ -461,8 +485,13 @@ void AppBackend::setEngineState(bool active, bool starting) {
 void AppBackend::refreshDevices() {
     char* raw = sb_list_devices_json();
     if (!raw) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(raw));
+    const QByteArray json(raw);
     sb_free_string(raw);
+    applyDevicesJson(json);
+}
+
+void AppBackend::applyDevicesJson(const QByteArray& json) {
+    const QJsonDocument doc = QJsonDocument::fromJson(json);
     if (!doc.isObject()) return;
 
     const QJsonObject obj = doc.object();
@@ -557,8 +586,18 @@ QString AppBackend::audioSetupIssue() const {
 void AppBackend::refreshSessions() {
     char* raw = sb_list_sessions_json();
     if (!raw) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(raw));
+    const QByteArray json(raw);
     sb_free_string(raw);
+    applySessionsJson(json);
+}
+
+bool AppBackend::uiVisible() const {
+    return (m_mainWindow && m_mainWindow->isVisible() && m_mainWindow->visibility() != QWindow::Minimized) ||
+           (m_popupWindow && m_popupWindow->isVisible());
+}
+
+void AppBackend::applySessionsJson(const QByteArray& json) {
+    const QJsonDocument doc = QJsonDocument::fromJson(json);
     if (!doc.isArray()) return;
     auto sessions = doc.array().toVariantList();
     if (sessions == m_audioSessions) return;
@@ -599,6 +638,11 @@ void AppBackend::dismissStartupNotice(bool dontShowAgain) {
 }
 
 void AppBackend::pollMeters() {
+    if (!m_screenshotMode) {
+        // Nobody can see the meters while hidden, so poll slowly then.
+        const int wanted = (uiVisible() || m_engineStarting) ? 33 : 250;
+        if (m_meterTimer.interval() != wanted) m_meterTimer.setInterval(wanted);
+    }
     float il = 0, ir = 0, ol = 0, orr = 0, red = 0;
     sb_get_meters(&il, &ir, &ol, &orr, &red);
 
@@ -698,26 +742,77 @@ void AppBackend::pollMeters() {
 }
 
 void AppBackend::pollSessions() {
-    if (!m_screenshotMode) {
-        refreshDevices();
-        if (m_windowsRoute.active()) {
-            const QString source = m_windowsRoute.source();
-            const bool consoleChanged = std::any_of(m_outputDevices.cbegin(), m_outputDevices.cend(), [&source](const QVariant& entry) {
-                const auto endpoint = entry.toMap();
-                return endpoint.value("isConsoleDefault").toBool() && endpoint.value("id").toString() != source;
-            });
-            if (m_windowsOutput.value("id").toString() != source || consoleChanged ||
-                !PlaybackSelection::available(m_outputDevices, m_activeDirectOutput)) stopEngine();
-        } else if (m_directMode && engineRequested() && directOutputId() != m_activeDirectOutput) {
-            startEngine();
+    if (m_screenshotMode) {
+        refreshSessions();
+        return;
+    }
+    if (m_sessionEnding) {
+        // The session end was cancelled; resume what prepareForSessionEnd() released.
+        m_sessionEnding = false;
+        if (m_wantBoost) startEngine();
+        return;
+    }
+    const bool visible = uiVisible();
+    if (!visible && !engineRequested() && !m_wantBoost) return;
+    if (m_pollInFlight) return;
+    m_pollInFlight = true;
+
+    // Windows audio queries can block for a while, so run them off the UI thread.
+    const QByteArray master = masterOutputId();
+    QPointer<AppBackend> self(this);
+    QThreadPool::globalInstance()->start([self, master, visible]() {
+        QByteArray devices;
+        QByteArray sessions;
+        float masterLevel = 1.0f;
+        if (char* raw = sb_list_devices_json()) {
+            devices = QByteArray(raw);
+            sb_free_string(raw);
         }
-    }
-    refreshSessions();
-    const double mv = std::round(static_cast<double>(sb_get_master_volume(masterOutputId().constData())) * 100.0);
-    if (!qFuzzyCompare(m_masterVolume + 1.0, mv + 1.0)) {
-        m_masterVolume = mv;
-        emit masterVolumeChanged();
-    }
+        if (visible) {
+            if (char* raw = sb_list_sessions_json()) {
+                sessions = QByteArray(raw);
+                sb_free_string(raw);
+            }
+            masterLevel = sb_get_master_volume(master.constData());
+        }
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, devices, sessions, masterLevel, visible]() {
+            if (!self) return;
+            AppBackend* const backend = self.data();
+            backend->m_pollInFlight = false;
+            if (!devices.isEmpty()) backend->applyDevicesJson(devices);
+            if (backend->m_windowsRoute.active()) {
+                const QString source = backend->m_windowsRoute.source();
+                const bool consoleChanged = std::any_of(backend->m_outputDevices.cbegin(), backend->m_outputDevices.cend(),
+                    [&source](const QVariant& entry) {
+                        const auto endpoint = entry.toMap();
+                        return endpoint.value("isConsoleDefault").toBool() && endpoint.value("id").toString() != source;
+                    });
+                if (backend->m_windowsOutput.value("id").toString() != source || consoleChanged ||
+                    !PlaybackSelection::available(backend->m_outputDevices, backend->m_activeDirectOutput))
+                    backend->stopEngine();
+            } else if (backend->m_directMode && backend->engineRequested() &&
+                       backend->directOutputId() != backend->m_activeDirectOutput) {
+                backend->startEngine();
+            }
+            if (visible) {
+                if (!sessions.isEmpty()) backend->applySessionsJson(sessions);
+                const double mv = std::round(static_cast<double>(masterLevel) * 100.0);
+                if (!qFuzzyCompare(backend->m_masterVolume + 1.0, mv + 1.0)) {
+                    backend->m_masterVolume = mv;
+                    emit backend->masterVolumeChanged();
+                }
+            }
+            // Boost the user asked for stopped on its own (devices not ready after
+            // login, a device change, resume from sleep): retry with a growing delay.
+            if (backend->m_wantBoost && !backend->engineRequested() &&
+                (!backend->m_retryClock.isValid() || backend->m_retryClock.hasExpired(backend->m_retryDelayMs))) {
+                backend->m_retryClock.restart();
+                backend->m_retryDelayMs = std::min(30000, backend->m_retryDelayMs * 2);
+                backend->startEngine();
+            }
+        }, Qt::QueuedConnection);
+    });
 }
 
 QIcon AppBackend::buildSpeakerIcon(bool active) {
@@ -750,7 +845,13 @@ QIcon AppBackend::buildSpeakerIcon(bool active) {
 }
 
 void AppBackend::setupTray() {
-    if (!QSystemTrayIcon::isSystemTrayAvailable() || m_trayIcon) return;
+    if (m_trayIcon) return;
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        // At login Explorer may not have created the taskbar yet; keep trying.
+        if (!m_trayRetryTimer.isActive() && m_trayRetryCount < 30) m_trayRetryTimer.start();
+        return;
+    }
+    m_trayRetryTimer.stop();
 
     m_trayIcon = new QSystemTrayIcon(buildSpeakerIcon(m_engineActive), this);
     m_trayIcon->setToolTip(QStringLiteral("Super Booster — Volume Overdrive"));
@@ -860,6 +961,15 @@ void AppBackend::togglePopup() {
     m_popupWindow->show();
     m_popupWindow->raise();
     m_popupWindow->requestActivate();
+}
+
+void AppBackend::prepareForSessionEnd() {
+    if (m_screenshotMode) return;
+    // Windows is about to end the session: save the intent to keep boosting and
+    // put the default playback devices back so the next login starts clean.
+    m_sessionEnding = true;
+    saveSettings();
+    m_windowsRoute.stop();
 }
 
 void AppBackend::quitApp() {
