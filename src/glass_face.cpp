@@ -68,6 +68,16 @@ void paintHaze(QPainter* painter, const QRectF& bounds, const QPointF& origin,
 
 GlassFace::GlassFace(QQuickItem* parent) : QQuickPaintedItem(parent) {
     setAntialiasing(true);
+    // Repainting the wallpaper-sampled glass on the CPU for every pixel the window
+    // moves made dragging very slow, so the offset settles once movement stops.
+    m_positionSettle.setSingleShot(true);
+    m_positionSettle.setInterval(150);
+    connect(&m_positionSettle, &QTimer::timeout, this, [this] {
+        if (m_screenPosition == m_pendingScreenPosition) return;
+        m_screenPosition = m_pendingScreenPosition;
+        if (finishFor(m_material).sampleOpacity > 0) update();
+        emit screenPositionChanged();
+    });
 }
 
 void GlassFace::setPoints(const QVariantList& points) {
@@ -100,10 +110,17 @@ void GlassFace::setWallpaperGeometry(const QRect& geometry) {
 }
 
 void GlassFace::setScreenPosition(const QPointF& position) {
-    if (m_screenPosition == position) return;
-    m_screenPosition = position;
-    if (finishFor(m_material).sampleOpacity > 0) update();
-    emit screenPositionChanged();
+    if (m_hasScreenPosition ? m_pendingScreenPosition == position : m_screenPosition == position) return;
+    m_pendingScreenPosition = position;
+    if (!m_hasScreenPosition) {
+        // The first position is applied right away so the pane never starts unsampled.
+        m_hasScreenPosition = true;
+        m_screenPosition = position;
+        if (finishFor(m_material).sampleOpacity > 0) update();
+        emit screenPositionChanged();
+        return;
+    }
+    m_positionSettle.start();
 }
 
 void GlassFace::paint(QPainter* painter) {

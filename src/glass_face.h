@@ -2,6 +2,7 @@
 
 #include <QImage>
 #include <QQuickPaintedItem>
+#include <QTimer>
 #include <QVariant>
 #include <QtQml/qqmlregistration.h>
 
@@ -42,4 +43,7 @@ private:
     QImage m_wallpaper;
     QRect m_wallpaperGeometry;
     QPointF m_screenPosition;
+    QPointF m_pendingScreenPosition;
+    QTimer m_positionSettle;
+    bool m_hasScreenPosition = false;
 };

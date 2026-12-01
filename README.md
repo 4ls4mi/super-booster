@@ -73,7 +73,7 @@ Copy-Item build/super_booster_update_helper.exe dist/app/
   Set-Content dist/app/qt.conf -Encoding ascii
 Copy-Item third-party dist/app/ -Recurse
 ./packaging/Build-Installer.ps1 -StageDirectory dist/app -OutputDirectory dist `
-  -Version 2.1.4 -IsccPath 'C:/path/to/ISCC.exe'
+  -Version 2.1.5 -IsccPath 'C:/path/to/ISCC.exe'
 ```
 
 Qt, MinGW, and Rust dependency notices are in [third-party](third-party/README.md), along with corresponding Qt source links.
