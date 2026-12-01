@@ -1,12 +1,12 @@
 #pragma once
 
 #include <QImage>
-#include <QQuickPaintedItem>
+#include <QQuickItem>
 #include <QTimer>
 #include <QVariant>
 #include <QtQml/qqmlregistration.h>
 
-class GlassFace : public QQuickPaintedItem {
+class GlassFace : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(QVariantList points READ points WRITE setPoints NOTIFY pointsChanged)
@@ -17,7 +17,6 @@ class GlassFace : public QQuickPaintedItem {
 
 public:
     explicit GlassFace(QQuickItem* parent = nullptr);
-    void paint(QPainter* painter) override;
 
     QVariantList points() const { return m_points; }
     QString material() const { return m_material; }
@@ -37,7 +36,20 @@ signals:
     void wallpaperGeometryChanged();
     void screenPositionChanged();
 
+protected:
+    QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
+    void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
+
 private:
+    void paint(QPainter* painter);
+    void invalidateCache();
+
+    // The glass is rasterized on the CPU, so it is drawn once and reused. While the
+    // item is being resized the last image is stretched, then redrawn once it settles.
+    QImage m_cache;
+    QTimer m_sizeSettle;
+    bool m_cacheStale = true;
+    bool m_resizing = false;
     QVariantList m_points;
     QString m_material;
     QImage m_wallpaper;

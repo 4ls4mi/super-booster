@@ -2,6 +2,9 @@
 
 #include <QLinearGradient>
 #include <QPainter>
+#include <QQuickWindow>
+#include <QtMath>
+#include <QSGSimpleTextureNode>
 #include <QPainterPath>
 #include <QRadialGradient>
 #include <QRandomGenerator>
@@ -66,8 +69,14 @@ void paintHaze(QPainter* painter, const QRectF& bounds, const QPointF& origin,
 
 }
 
-GlassFace::GlassFace(QQuickItem* parent) : QQuickPaintedItem(parent) {
-    setAntialiasing(true);
+GlassFace::GlassFace(QQuickItem* parent) : QQuickItem(parent) {
+    setFlag(ItemHasContents, true);
+    m_sizeSettle.setSingleShot(true);
+    m_sizeSettle.setInterval(120);
+    connect(&m_sizeSettle, &QTimer::timeout, this, [this] {
+        m_resizing = false;
+        invalidateCache();
+    });
     // Repainting the wallpaper-sampled glass on the CPU for every pixel the window
     // moves made dragging very slow, so the offset settles once movement stops.
     m_positionSettle.setSingleShot(true);
@@ -75,22 +84,69 @@ GlassFace::GlassFace(QQuickItem* parent) : QQuickPaintedItem(parent) {
     connect(&m_positionSettle, &QTimer::timeout, this, [this] {
         if (m_screenPosition == m_pendingScreenPosition) return;
         m_screenPosition = m_pendingScreenPosition;
-        if (finishFor(m_material).sampleOpacity > 0) update();
+        if (finishFor(m_material).sampleOpacity > 0) invalidateCache();
         emit screenPositionChanged();
     });
+}
+
+void GlassFace::invalidateCache() {
+    m_cacheStale = true;
+    update();
+}
+
+void GlassFace::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
+    QQuickItem::geometryChange(newGeometry, oldGeometry);
+    if (newGeometry.size() == oldGeometry.size()) return;
+    if (m_cache.isNull()) {
+        invalidateCache();
+        return;
+    }
+    m_resizing = true;
+    m_sizeSettle.start();
+    update();
+}
+
+QSGNode* GlassFace::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
+    auto* node = static_cast<QSGSimpleTextureNode*>(oldNode);
+    if (width() <= 2 || height() <= 2 || !window()) {
+        delete node;
+        return nullptr;
+    }
+    bool rendered = false;
+    if (m_cache.isNull() || (m_cacheStale && !m_resizing)) {
+        const qreal ratio = window()->effectiveDevicePixelRatio();
+        QImage image(QSize(qCeil(width() * ratio), qCeil(height() * ratio)), QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(ratio);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        paint(&painter);
+        painter.end();
+        m_cache = image;
+        m_cacheStale = false;
+        rendered = true;
+    }
+    if (!node) {
+        node = new QSGSimpleTextureNode;
+        node->setOwnsTexture(true);
+        node->setFiltering(QSGTexture::Linear);
+    }
+    if (rendered || !node->texture()) node->setTexture(window()->createTextureFromImage(m_cache));
+    node->setRect(0, 0, width(), height());
+    return node;
 }
 
 void GlassFace::setPoints(const QVariantList& points) {
     if (m_points == points) return;
     m_points = points;
-    update();
+    invalidateCache();
     emit pointsChanged();
 }
 
 void GlassFace::setMaterial(const QString& material) {
     if (m_material == material) return;
     m_material = material;
-    update();
+    invalidateCache();
     emit materialChanged();
 }
 
@@ -98,14 +154,14 @@ void GlassFace::setWallpaper(const QVariant& wallpaper) {
     const auto image = wallpaper.value<QImage>();
     if (m_wallpaper.cacheKey() == image.cacheKey()) return;
     m_wallpaper = image;
-    if (finishFor(m_material).sampleOpacity > 0) update();
+    if (finishFor(m_material).sampleOpacity > 0) invalidateCache();
     emit wallpaperChanged();
 }
 
 void GlassFace::setWallpaperGeometry(const QRect& geometry) {
     if (m_wallpaperGeometry == geometry) return;
     m_wallpaperGeometry = geometry;
-    if (finishFor(m_material).sampleOpacity > 0) update();
+    if (finishFor(m_material).sampleOpacity > 0) invalidateCache();
     emit wallpaperGeometryChanged();
 }
 
@@ -116,7 +172,7 @@ void GlassFace::setScreenPosition(const QPointF& position) {
         // The first position is applied right away so the pane never starts unsampled.
         m_hasScreenPosition = true;
         m_screenPosition = position;
-        if (finishFor(m_material).sampleOpacity > 0) update();
+        if (finishFor(m_material).sampleOpacity > 0) invalidateCache();
         emit screenPositionChanged();
         return;
     }
