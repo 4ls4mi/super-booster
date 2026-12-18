@@ -4,9 +4,11 @@
 mod backend;
 mod notify;
 mod devices;
+mod mic_effect;
 mod platform;
 mod route;
 mod settings;
+mod soundboard;
 mod tray;
 mod updater;
 
@@ -52,6 +54,16 @@ struct App {
     install_after_download: Cell<bool>,
     toast_tx: Sender<&'static str>,
     toast_rx: Receiver<&'static str>,
+    board: RefCell<soundboard::Soundboard>,
+    /// Sound shortcuts registered with Windows, with the sound each plays.
+    sound_keys: RefCell<Vec<(HotKey, u64)>>,
+    /// Device ids behind the soundboard's microphone and output lists.
+    board_ids: RefCell<(Vec<String>, Vec<String>)>,
+    capture_error: RefCell<String>,
+    last_sound_key: Cell<(u64, std::time::Instant)>,
+    /// Result of a running mic effect install or removal.
+    effect_rx: RefCell<Option<Receiver<Result<(), String>>>>,
+    effect_note: RefCell<String>,
 }
 
 fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -398,8 +410,189 @@ impl App {
         platform::bring_to_front(self.mini.window());
     }
 
+    fn refresh_effect_note(&self, error: Option<String>) {
+        let installed = self.board.borrow().effect_installed;
+        *self.effect_note.borrow_mut() = match error {
+            Some(e) => e,
+            None if installed => {
+                let skipped = mic_effect::mics_using_effect_pack();
+                if skipped.is_empty() {
+                    "Installed. Discord, games and every app that uses your mic hear the sounds.".into()
+                } else {
+                    format!(
+                        "Installed, but skipped on {}: in Windows Sound settings, set its Audio enhancements to \u{201c}Device Default Effects\u{201d}.",
+                        skipped.join(", ")
+                    )
+                }
+            }
+            None => "Adds the sounds to your real microphone. One Windows permission prompt, no restart.".into(),
+        };
+    }
+
+    /// Starts installing or removing the mic effect with administrator rights.
+    fn change_effect(&self, action: &'static str) {
+        if self.effect_rx.borrow().is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(mic_effect::run_elevated(action));
+        });
+        *self.effect_rx.borrow_mut() = Some(rx);
+        *self.effect_note.borrow_mut() = if action == "install" {
+            "Setting up… Allow the Windows prompt. Sound pauses for a second.".into()
+        } else {
+            "Removing… Allow the Windows prompt. Sound pauses for a second.".into()
+        };
+    }
+
+    /// Copies the soundboard state into the UI after a change.
+    fn sync_soundboard(&self) {
+        let mut board = self.board.borrow_mut();
+        board.dirty = false;
+        let b = self.backend.borrow();
+        let g = self.main.global::<Soundboard>();
+        let virtual_mic = soundboard::Soundboard::virtual_mic_output(&b.devices);
+
+        let mics = soundboard::Soundboard::microphones(&b.devices);
+        let mut mic_names = vec!["Automatic (Windows communications microphone)".to_string()];
+        let mut mic_ids = vec![String::new()];
+        for d in &mics {
+            mic_names.push(d.name.clone());
+            mic_ids.push(d.id.clone());
+        }
+        let mut out_names = vec![if board.effect_installed {
+            "Automatic (into my microphone with the mic effect)".to_string()
+        } else {
+            match virtual_mic {
+                Some(d) => format!("Automatic virtual microphone ({})", d.name),
+                None => "Automatic (install the mic effect first)".to_string(),
+            }
+        }];
+        let mut out_ids = vec![String::new()];
+        out_names.push("Into my microphone (mic effect)".to_string());
+        out_ids.push(audio_core::soundboard::MIC_EFFECT_OUTPUT.to_string());
+        for d in &b.devices.outputs {
+            out_names.push(d.name.clone());
+            out_ids.push(d.id.clone());
+        }
+        let index_of = |list: &[String], id: &str| list.iter().position(|x| x == id).unwrap_or(0) as i32;
+        g.set_mic_names(names(mic_names));
+        g.set_mic_index(index_of(&mic_ids, &board.s.mic_device));
+        g.set_output_names(names(out_names));
+        g.set_output_index(index_of(&out_ids, &board.s.output_device));
+        *self.board_ids.borrow_mut() = (mic_ids, out_ids);
+
+        g.set_enabled(board.s.enabled);
+        g.set_running(audio_core::soundboard::is_running());
+        g.set_status(board.status.clone().into());
+        g.set_virtual_mic_found(virtual_mic.is_some());
+        g.set_effect_installed(board.effect_installed);
+        g.set_effect_busy(self.effect_rx.borrow().is_some());
+        g.set_effect_message(self.effect_note.borrow().clone().into());
+        g.set_mic_enabled(board.s.mic_enabled);
+        g.set_monitor(board.s.monitor);
+        g.set_mic_gain(board.s.mic_gain);
+        g.set_sounds_gain(board.s.sounds_gain);
+        g.set_capturing_id(board.capturing.map_or(-1, |id| id as i32));
+        g.set_capture_error(self.capture_error.borrow().clone().into());
+        let conflicts = &board.key_conflicts;
+        g.set_sounds(to_model(
+            board
+                .s
+                .sounds
+                .iter()
+                .map(|s| {
+                    let mut problem = board.problem(s.id);
+                    if problem.is_empty() && conflicts.contains(&s.id) {
+                        problem = format!("{} is used by another app. Pick another key.", s.key);
+                    }
+                    SoundItem {
+                        id: s.id as i32,
+                        name: s.name.clone().into(),
+                        key: s.key.clone().into(),
+                        volume: s.volume,
+                        playing: board.playing.contains(&s.id),
+                        problem: problem.into(),
+                    }
+                })
+                .collect(),
+        ));
+    }
+
+    /// Registers the sound shortcuts with Windows when they change.
+    fn sync_sound_keys(&self) {
+        let Some(manager) = &self.hotkeys else { return };
+        let wanted = self.board.borrow().hotkeys();
+        let mut current = self.sound_keys.borrow_mut();
+        if *current == wanted {
+            return;
+        }
+        for (key, _) in current.iter() {
+            let _ = manager.unregister(*key);
+        }
+        let mut conflicts = Vec::new();
+        for (key, id) in &wanted {
+            if manager.register(*key).is_err() {
+                conflicts.push(*id);
+            }
+        }
+        // Remember what was asked for, so a refused key is not retried every frame.
+        *current = wanted;
+        drop(current);
+        let mut board = self.board.borrow_mut();
+        if board.key_conflicts != conflicts {
+            board.key_conflicts = conflicts;
+            board.dirty = true;
+        }
+    }
+
+    /// A sound shortcut was pressed. Holding a key repeats the press; ignore
+    /// repeats so a held key does not keep restarting the sound.
+    fn sound_key_pressed(&self, hotkey_id: u32) {
+        let Some(sound) = self.sound_keys.borrow().iter().find(|(k, _)| k.id() == hotkey_id).map(|(_, s)| *s) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let (last_sound, last_time) = self.last_sound_key.get();
+        if last_sound == sound && now.duration_since(last_time) < Duration::from_millis(300) {
+            self.last_sound_key.set((sound, now));
+            return;
+        }
+        self.last_sound_key.set((sound, now));
+        self.board.borrow_mut().play(sound);
+    }
+
+    fn tick_soundboard(&self, visible: bool) {
+        let finished = self.effect_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = finished {
+            self.effect_rx.borrow_mut().take();
+            self.board.borrow_mut().effect_installed = mic_effect::is_installed();
+            self.refresh_effect_note(result.err());
+            self.board.borrow_mut().dirty = true;
+        }
+        {
+            let enabled = self.board.borrow().s.enabled;
+            self.backend.borrow_mut().keep_devices_fresh = enabled;
+            let devices = self.backend.borrow().devices.clone();
+            self.board.borrow_mut().tick(&devices);
+        }
+        self.sync_sound_keys();
+        if visible && self.main.get_active_tab() == 3 {
+            let (mic, out) = audio_core::soundboard::peaks();
+            let g = self.main.global::<Soundboard>();
+            g.set_mic_peak(mic);
+            g.set_out_peak(out);
+            g.set_running(audio_core::soundboard::is_running());
+        }
+        if self.board.borrow().dirty {
+            self.sync_soundboard();
+        }
+    }
+
     fn quit(&self) {
         self.remember_geometry();
+        self.board.borrow_mut().shutdown();
         self.backend.borrow_mut().shutdown();
         self.tray.borrow_mut().take();
         self.update_win.hide().ok();
@@ -429,8 +622,8 @@ fn wire_callbacks(app: &Rc<App>) {
         }};
     }
 
-    on!(on_start_drag, |a| platform::start_drag(a.main.window()));
-    on!(on_start_resize, |a| platform::start_resize(a.main.window()));
+    on!(on_start_drag, |a| platform::start_drag(&a.main));
+    on!(on_start_resize, |a| platform::start_resize(&a.main));
     on!(on_minimize, |a| a.main.window().set_minimized(true));
     on!(on_toggle_maximize, |a| {
         let w = a.main.window();
@@ -540,7 +733,74 @@ fn wire_callbacks(app: &Rc<App>) {
         a.update_win.hide().ok();
     });
     on_update!(on_open_releases, |_a| platform::open_shell(updater::RELEASES_PAGE));
-    on_update!(on_start_drag, |a| platform::start_drag(a.update_win.window()));
+    on_update!(on_start_drag, |a| platform::start_drag(&a.update_win));
+
+    // ----- Soundboard ---------------------------------------------------------
+    let g = app.main.global::<Soundboard>();
+    macro_rules! on_board {
+        ($setter:ident, |$app:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
+            let weak = weak.clone();
+            g.$setter(move |$($arg: $ty),*| {
+                if let Some($app) = weak.upgrade() {
+                    $body;
+                    $app.sync_soundboard();
+                }
+            });
+        }};
+    }
+    on_board!(on_toggled, |a, on: bool| a.board.borrow_mut().set_enabled(on));
+    on_board!(on_mic_selected, |a, i: i32| {
+        let id = a.board_ids.borrow().0.get(i as usize).cloned().unwrap_or_default();
+        a.board.borrow_mut().set_mic_device(id)
+    });
+    on_board!(on_output_selected, |a, i: i32| {
+        let id = a.board_ids.borrow().1.get(i as usize).cloned().unwrap_or_default();
+        a.board.borrow_mut().set_output_device(id)
+    });
+    on_board!(on_mic_enabled_toggled, |a, on: bool| a.board.borrow_mut().set_mic_enabled(on));
+    on_board!(on_monitor_toggled, |a, on: bool| a.board.borrow_mut().set_monitor(on));
+    on_board!(on_mic_gain_moved, |a, v: f32| a.board.borrow_mut().set_mic_gain(v));
+    on_board!(on_sounds_gain_moved, |a, v: f32| a.board.borrow_mut().set_sounds_gain(v));
+    on_board!(on_stop_all, |a| a.board.borrow_mut().stop_all());
+    on_board!(on_install_effect, |a| a.change_effect("install"));
+    on_board!(on_remove_effect, |a| a.change_effect("remove"));
+    on_board!(on_play, |a, id: i32| {
+        let id = id as u64;
+        if a.board.borrow().playing.contains(&id) {
+            audio_core::soundboard::stop_clip(id);
+        } else {
+            a.board.borrow_mut().play(id);
+        }
+    });
+    on_board!(on_remove, |a, id: i32| a.board.borrow_mut().remove(id as u64));
+    on_board!(on_volume_moved, |a, id: i32, v: f32| a.board.borrow_mut().set_volume(id as u64, v));
+    on_board!(on_set_key, |a, id: i32| {
+        a.capture_error.borrow_mut().clear();
+        a.board.borrow_mut().begin_capture(id as u64);
+        a.sync_sound_keys();
+    });
+    on_board!(on_cancel_key, |a| {
+        a.capture_error.borrow_mut().clear();
+        a.board.borrow_mut().cancel_capture()
+    });
+    on_board!(on_key_captured, |a, text: SharedString, ctrl: bool, alt: bool, shift: bool, win: bool| {
+        // Modifier keys alone arrive first; wait for the real key.
+        let is_modifier = matches!(text.as_str(), "\u{10}" | "\u{11}" | "\u{12}" | "\u{13}" | "\u{14}" | "\u{15}" | "\u{16}" | "\u{17}" | "\u{18}" | "");
+        if !is_modifier {
+            let result = a.board.borrow_mut().capture_key(&text, ctrl, alt, shift, win);
+            *a.capture_error.borrow_mut() = result.err().unwrap_or_default();
+        }
+    });
+    on_board!(on_add_sounds, |a| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Add sounds to the soundboard")
+            .add_filter("Audio files", &["wav", "mp3", "ogg", "flac", "m4a", "aac"])
+            .set_parent(&a.main.window().window_handle())
+            .pick_files();
+        if let Some(files) = picked {
+            a.board.borrow_mut().add_files(files);
+        }
+    });
 
     {
         let weak = weak.clone();
@@ -571,6 +831,11 @@ fn wire_callbacks(app: &Rc<App>) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    // The administrator copy that sets up or removes the mic effect.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--mic-effect") {
+        std::process::exit(mic_effect::elevated_main(&args[2..]));
+    }
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     // Only one copy may run: a second launch asks the first to show itself.
@@ -613,7 +878,16 @@ fn main() -> Result<(), slint::PlatformError> {
         install_after_download: Cell::new(false),
         toast_tx,
         toast_rx,
+        board: RefCell::new(soundboard::Soundboard::new(&app_dir)),
+        sound_keys: RefCell::new(Vec::new()),
+        board_ids: RefCell::default(),
+        capture_error: RefCell::new(String::new()),
+        last_sound_key: Cell::new((0, std::time::Instant::now())),
+        effect_rx: RefCell::new(None),
+        effect_note: RefCell::new(String::new()),
     });
+    app.board.borrow_mut().effect_installed = mic_effect::is_installed();
+    app.refresh_effect_note(None);
     wire_callbacks(&app);
     {
         let weak = Rc::downgrade(&app);
@@ -652,9 +926,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     Some(0) => with_backend(&a, |b| b.step_volume(5.0)),
                     Some(1) => with_backend(&a, |b| b.step_volume(-5.0)),
                     Some(2) => with_backend(&a, |b| b.toggle_engine()),
-                    _ => {}
+                    _ => a.sound_key_pressed(event.id),
                 }
             }
+            a.tick_soundboard(visible);
             let actions = a.tray.borrow().as_ref().map(tray::Tray::poll).unwrap_or_default();
             for action in actions {
                 match action {
@@ -683,6 +958,7 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop_until_quit()?;
     drop(meter_timer);
     drop(session_timer);
+    app.board.borrow_mut().shutdown();
     app.backend.borrow_mut().shutdown();
     Ok(())
 }

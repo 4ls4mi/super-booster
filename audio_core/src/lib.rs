@@ -1,5 +1,7 @@
 mod dsp;
 mod wasapi;
+pub mod mic_link;
+pub mod soundboard;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;

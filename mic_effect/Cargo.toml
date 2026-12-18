@@ -1,0 +1,40 @@
+[package]
+name = "super_booster_mic_effect"
+version = "3.0.0"
+edition = "2021"
+description = "Windows audio effect that adds Super Booster soundboard sounds to the microphone"
+license = "MIT"
+publish = false
+
+[lib]
+name = "super_booster_mic_effect"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# The effect runs inside the Windows audio engine: a panic must never unwind into it.
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

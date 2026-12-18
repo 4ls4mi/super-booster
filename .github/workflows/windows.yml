@@ -27,7 +27,10 @@ jobs:
           python -m pip install 'aqtinstall==3.3.0'
           # Only the MinGW compiler is used (linker and resource compiler). The app no longer uses Qt.
           python -m aqt install-tool --outputdir $tools windows desktop tools_mingw1310 qt.tools.win64_mingw1310
-          rustup target add x86_64-pc-windows-gnu
+          # Build scripts must run on the GNU toolchain too: embed-resource picks windres
+          # or rc.exe from the toolchain it is compiled with, and rc.exe output cannot link here.
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
 
       - name: Compile, test, and stage the Windows application
         run: |
@@ -38,6 +41,9 @@ jobs:
 
           cargo test --locked --release --target x86_64-pc-windows-gnu --manifest-path audio_core/Cargo.toml
           cargo test --locked --release --target x86_64-pc-windows-gnu --manifest-path app/Cargo.toml
+          # The mic effect DLL that the Windows audio engine loads (see mic_effect/).
+          cargo test --locked --release --target x86_64-pc-windows-gnu --manifest-path mic_effect/Cargo.toml
+          cargo build --locked --release --target x86_64-pc-windows-gnu --manifest-path mic_effect/Cargo.toml
           ./packaging/Stage-App.ps1 -StageDirectory dist/app
 
       - name: Prepare verified Inno Setup 7.1.1

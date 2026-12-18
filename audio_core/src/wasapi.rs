@@ -34,9 +34,9 @@ use crate::dsp::{DspProcessor, SharedAudioState};
 
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
-struct ComGuard(bool);
+pub(crate) struct ComGuard(bool);
 impl ComGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             Self(hr == S_OK || hr == S_FALSE)
@@ -78,7 +78,7 @@ unsafe fn device_id(dev: &IMMDevice) -> String {
     }
 }
 
-unsafe fn device_friendly_name(dev: &IMMDevice) -> String {
+pub(crate) unsafe fn device_friendly_name(dev: &IMMDevice) -> String {
     let Ok(store) = dev.OpenPropertyStore(STGM_READ) else {
         return "Audio Device".to_string();
     };
@@ -93,7 +93,7 @@ unsafe fn device_friendly_name(dev: &IMMDevice) -> String {
     }
 }
 
-unsafe fn find_device(
+pub(crate) unsafe fn find_device(
     enumerator: &IMMDeviceEnumerator,
     flow: windows::Win32::Media::Audio::EDataFlow,
     id_or_name: &str,
@@ -425,7 +425,7 @@ pub fn set_master_volume(id: &str, val: f32) -> bool {
     }
 }
 
-struct AudioEvent(windows::Win32::Foundation::HANDLE);
+pub(crate) struct AudioEvent(pub(crate) windows::Win32::Foundation::HANDLE);
 
 impl Drop for AudioEvent {
     fn drop(&mut self) {
@@ -433,7 +433,7 @@ impl Drop for AudioEvent {
     }
 }
 
-fn stereo_float_format(sample_rate: u32) -> WAVEFORMATEX {
+pub(crate) fn stereo_float_format(sample_rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
         nChannels: 2,
@@ -447,9 +447,9 @@ fn stereo_float_format(sample_rate: u32) -> WAVEFORMATEX {
 
 /// Registers the calling thread with the Multimedia Class Scheduler so the
 /// audio loop keeps its timing while games or other apps load the CPU.
-struct MmcssGuard(Option<windows::Win32::Foundation::HANDLE>);
+pub(crate) struct MmcssGuard(Option<windows::Win32::Foundation::HANDLE>);
 impl MmcssGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut task_index = 0u32;
         let name: Vec<u16> = "Pro Audio".encode_utf16().chain(Some(0)).collect();
         let handle = unsafe { AvSetMmThreadCharacteristicsW(PCWSTR(name.as_ptr()), &mut task_index) };

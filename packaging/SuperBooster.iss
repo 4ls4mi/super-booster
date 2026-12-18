@@ -55,7 +55,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "taskbarhelp"; Description: "{cm:ShowTaskbarPinHelp}"; Flags: unchecked checkedonce
 
 [Files]
-Source: "{#StageDirectory}\*"; DestDir: "{app}"; Excludes: "booster_settings.json,booster_audio_route.json,booster_audio_route.json.lock,booster_update.ini"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDirectory}\*"; DestDir: "{app}"; Excludes: "booster_settings.json,booster_audio_route.json,booster_audio_route.json.lock,booster_update.ini,booster_soundboard.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
 ; Versions before 3.0 shipped a Qt build. Remove its libraries and plugin folders on upgrade.
@@ -87,7 +87,15 @@ Root: HKCU; Subkey: "{#OwnerRegistryKey}"; ValueType: string; ValueName: "OwnedD
 [Run]
 Filename: "{app}\{#AppExecutable}"; Description: "{cm:LaunchProgram,{#AppName}}"; WorkingDir: "{app}"; Flags: postinstall nowait runasoriginaluser skipifsilent; AfterInstall: ShowTaskbarPinInstruction
 
+[UninstallRun]
+; The mic effect lives in Program Files and the audio engine; removing it needs one administrator prompt.
+Filename: "{app}\{#AppExecutable}"; Parameters: "--mic-effect remove"; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; RunOnceId: "RemoveMicEffect"; Check: MicEffectInstalled
+
 [Code]
+function MicEffectInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SOFTWARE\Super Booster\Mic Effect');
+end;
 const
   OwnerRegistryKey = '{#OwnerRegistryKey}';
   UninstallRegistryKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppId}}_is1';
@@ -98,6 +106,7 @@ const
   RouteFile = 'booster_audio_route.json';
   RouteLockFile = 'booster_audio_route.json.lock';
   UpdateFile = 'booster_update.ini';
+  SoundboardFile = 'booster_soundboard.json';
 
 var
   MarkOwnedDirectory, PurgeData: Boolean;
@@ -153,7 +162,8 @@ end;
 function IsKnownDataFile(const Name: String): Boolean;
 begin
   Result := SameText(Name, SettingsFile) or SameText(Name, RouteFile) or
-    SameText(Name, RouteLockFile) or SameText(Name, UpdateFile);
+    SameText(Name, RouteLockFile) or SameText(Name, UpdateFile) or
+    SameText(Name, SoundboardFile);
 end;
 
 function DirectoryContainsOnlyKnownData(const Dir: String): Boolean;
@@ -236,7 +246,8 @@ begin
   if FileOrDirExists(PathCombine(Dir, SettingsFile)) or
      FileOrDirExists(PathCombine(Dir, RouteFile)) or
      FileOrDirExists(PathCombine(Dir, RouteLockFile)) or
-     FileOrDirExists(PathCombine(Dir, UpdateFile)) then
+     FileOrDirExists(PathCombine(Dir, UpdateFile)) or
+     FileOrDirExists(PathCombine(Dir, SoundboardFile)) then
     Result := SuppressibleMsgBox(CustomMessage('RemoveSettingsPrompt'), mbConfirmation,
       MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
 end;
@@ -258,14 +269,16 @@ end;
 
 procedure RemoveOwnedAppData(const Dir: String);
 var
-  RemovedSettings, RemovedRoute, RemovedLock, RemovedUpdate: Boolean;
+  RemovedSettings, RemovedRoute, RemovedLock, RemovedUpdate, RemovedSoundboard: Boolean;
 begin
   if not DirExists(Dir) then Exit;
   RemovedSettings := RemoveKnownDataFile(Dir, SettingsFile);
   RemovedRoute := RemoveKnownDataFile(Dir, RouteFile);
   RemovedLock := RemoveKnownDataFile(Dir, RouteLockFile);
   RemovedUpdate := RemoveKnownDataFile(Dir, UpdateFile);
-  if not RemovedSettings or not RemovedRoute or not RemovedLock or not RemovedUpdate then begin
+  RemovedSoundboard := RemoveKnownDataFile(Dir, SoundboardFile);
+  if not RemovedSettings or not RemovedRoute or not RemovedLock or not RemovedUpdate or
+     not RemovedSoundboard then begin
     Log('Some Super Booster settings could not be removed safely and were kept.');
     if not UninstallSilent then
       SuppressibleMsgBox(CustomMessage('RemoveSettingsIncomplete'), mbInformation, MB_OK, IDOK);

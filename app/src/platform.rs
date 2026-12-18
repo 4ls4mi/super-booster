@@ -40,13 +40,33 @@ fn begin_nc_drag(window: &slint::Window, hit: u32) {
     }
 }
 
-/// Hands the drag to Windows so moving gets Aero Snap and stays smooth.
-pub fn start_drag(window: &slint::Window) {
-    begin_nc_drag(window, HTCAPTION);
+/// Windows' move/size loop swallows the mouse-up, so Slint would keep the
+/// pressed title bar grabbed and send every later click to it. Tell Slint the
+/// button went up (off-window, so no click fires) on the next loop turn.
+fn release_pointer_soon<C: slint::ComponentHandle + 'static>(component: &C) {
+    let weak = component.as_weak();
+    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+        if let Some(c) = weak.upgrade() {
+            let position = slint::LogicalPosition::new(-10_000.0, -10_000.0);
+            let window = c.window();
+            window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+        }
+    });
 }
 
-pub fn start_resize(window: &slint::Window) {
-    begin_nc_drag(window, HTBOTTOMRIGHT);
+/// Hands the drag to Windows so moving gets Aero Snap and stays smooth.
+pub fn start_drag<C: slint::ComponentHandle + 'static>(component: &C) {
+    begin_nc_drag(component.window(), HTCAPTION);
+    release_pointer_soon(component);
+}
+
+pub fn start_resize<C: slint::ComponentHandle + 'static>(component: &C) {
+    begin_nc_drag(component.window(), HTBOTTOMRIGHT);
+    release_pointer_soon(component);
 }
 
 /// Uses the icon embedded in the executable for the window and taskbar.

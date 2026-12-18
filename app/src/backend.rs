@@ -29,6 +29,9 @@ pub struct Session {
 }
 
 struct PollResult {
+    /// The device generation when the scan started. A synchronous refresh or a
+    /// route change since then makes the scan stale.
+    generation: u64,
     devices: Option<DeviceLists>,
     sessions: Option<Vec<Session>>,
     master: Option<f32>,
@@ -64,10 +67,13 @@ pub struct Backend {
     poll_tx: Sender<PollResult>,
     poll_rx: Receiver<PollResult>,
     poll_in_flight: bool,
+    device_generation: u64,
     save_due: Option<Instant>,
     /// Set when something the UI shows has changed.
     pub ui_dirty: bool,
     pub show_setup_requested: bool,
+    /// Keep scanning devices while hidden (the soundboard needs them).
+    pub keep_devices_fresh: bool,
 }
 
 impl Backend {
@@ -103,9 +109,11 @@ impl Backend {
             poll_tx,
             poll_rx,
             poll_in_flight: false,
+            device_generation: 0,
             save_due: None,
             ui_dirty: true,
             show_setup_requested: false,
+            keep_devices_fresh: false,
         };
 
         let recovery = b.route.recover();
@@ -301,6 +309,8 @@ impl Backend {
     // ----- Devices --------------------------------------------------------
 
     pub fn refresh_devices(&mut self) {
+        // Scans already running started before this point and must not override it.
+        self.device_generation += 1;
         if let Some(lists) = DeviceLists::parse(&engine::list_devices_json()) {
             self.apply_devices(lists);
         }
@@ -620,7 +630,7 @@ impl Backend {
             self.poll_in_flight = false;
             self.apply_poll(result, visible);
         }
-        if !visible && !self.engine_requested() && !self.want_boost {
+        if !visible && !self.engine_requested() && !self.want_boost && !self.keep_devices_fresh {
             return;
         }
         if self.poll_in_flight {
@@ -629,6 +639,7 @@ impl Backend {
         self.poll_in_flight = true;
         let tx = self.poll_tx.clone();
         let master = self.master_output_id();
+        let generation = self.device_generation;
         std::thread::spawn(move || {
             let devices = DeviceLists::parse(&engine::list_devices_json());
             let (sessions, master) = if visible {
@@ -639,15 +650,20 @@ impl Backend {
             } else {
                 (None, None)
             };
-            let _ = tx.send(PollResult { devices, sessions, master });
+            let _ = tx.send(PollResult { generation, devices, sessions, master });
         });
     }
 
     fn apply_poll(&mut self, r: PollResult, visible: bool) {
-        if let Some(d) = r.devices {
+        // A scan that began before the route switched still shows the old Windows
+        // output. Acting on it would stop the boost the user just started.
+        let current = r.generation == self.device_generation;
+        if let Some(d) = r.devices.filter(|_| current) {
             self.apply_devices(d);
         }
-        if self.route.active() {
+        if !current {
+            // Wait for the next scan.
+        } else if self.route.active() {
             let source = self.route.source().to_owned();
             let console_changed = self.devices.outputs.iter().any(|e| e.is_console_default && e.id != source);
             let windows_out = self.devices.windows_output().map(|d| d.id.clone()).unwrap_or_default();

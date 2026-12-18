@@ -33,6 +33,8 @@ $built = Join-Path $app "target\$Target\release"
 foreach ($exe in 'super_booster.exe', 'super_booster_update_helper.exe') {
     Copy-Item -LiteralPath (Join-Path $built $exe) -Destination $stage
 }
+# The mic effect: copied to Program Files and registered only when the user installs it from the app.
+Copy-Item -LiteralPath (Join-Path $repo "mic_effect\target\$Target\release\super_booster_mic_effect.dll") -Destination $stage
 
 # Notices written for this project.
 $notices = Join-Path $stage 'third-party'

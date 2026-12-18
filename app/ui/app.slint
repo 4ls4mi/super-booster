@@ -589,6 +589,336 @@ component FieldLabel inherits Label {
     color: Palette.text-soft;
 }
 
+export struct SoundItem {
+    id: int,
+    name: string,
+    key: string,
+    volume: float,
+    playing: bool,
+    problem: string,
+}
+
+// Soundboard state, set from Rust through `global::<Soundboard>()`.
+export global Soundboard {
+    in property <bool> enabled;
+    in property <bool> running;
+    in property <string> status;
+    in property <bool> virtual-mic-found;
+    in property <[string]> mic-names;
+    in property <int> mic-index;
+    in property <[string]> output-names;
+    in property <int> output-index;
+    in property <bool> mic-enabled: true;
+    in property <bool> monitor: true;
+    in property <float> mic-gain: 1;
+    in property <float> sounds-gain: 0.8;
+    in property <float> mic-peak;
+    in property <float> out-peak;
+    in property <[SoundItem]> sounds;
+    in property <int> capturing-id: -1;
+    in property <string> capture-error;
+    in property <bool> effect-installed;
+    in property <bool> effect-busy;
+    in property <string> effect-message;
+    callback install-effect();
+    callback remove-effect();
+    callback toggled(bool);
+    callback mic-selected(int);
+    callback output-selected(int);
+    callback mic-enabled-toggled(bool);
+    callback monitor-toggled(bool);
+    callback mic-gain-moved(float);
+    callback sounds-gain-moved(float);
+    callback add-sounds();
+    callback stop-all();
+    callback play(int);
+    callback remove(int);
+    callback volume-moved(int, float);
+    callback set-key(int);
+    callback key-captured(string, bool, bool, bool, bool);
+    callback cancel-key();
+}
+
+component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <color> tint: Palette.text;
+    callback clicked;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: checked ? #34d39940 : touch.pressed ? #ffffff30 : touch.has-hover ? Palette.control-hover : Palette.control;
+    opacity: enabled ? 1 : 0.4;
+    Text {
+        text: root.glyph;
+        font-family: "Segoe Fluent Icons";
+        font-size: 14px;
+        color: root.checked ? Palette.good : root.tint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SoundboardPage inherits Card {
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (Soundboard.capturing-id >= 0) {
+                Soundboard.key-captured(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
+                return accept;
+            }
+            return reject;
+        }
+        focus-changed-event(reason) => {
+            if (!self.has-focus && Soundboard.capturing-id >= 0) {
+                Soundboard.cancel-key();
+            }
+        }
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    Label {
+                        text: "Soundboard";
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Label {
+                        text: "Mix sounds into your microphone. People in your call hear your voice and the sounds.";
+                        color: Palette.text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                Toggle {
+                    width: 90px;
+                    text: Soundboard.enabled ? "On" : "Off";
+                    checked: Soundboard.enabled;
+                    toggled(v) => { Soundboard.toggled(v); }
+                }
+            }
+            Label {
+                text: Soundboard.status;
+                color: Soundboard.enabled && !Soundboard.running ? Palette.warn : Palette.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Mic effect:"; }
+                Label {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: Soundboard.effect-message;
+                    color: Soundboard.effect-installed ? Palette.good : Palette.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                PillButton {
+                    text: Soundboard.effect-busy ? "Working…" : Soundboard.effect-installed ? "Remove" : "Install mic effect";
+                    checked: !Soundboard.effect-installed;
+                    clicked => {
+                        if (!Soundboard.effect-busy) {
+                            if (Soundboard.effect-installed) { Soundboard.remove-effect(); } else { Soundboard.install-effect(); }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Your microphone:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: Soundboard.mic-names;
+                    current-index: Soundboard.mic-index;
+                    selected => { Soundboard.mic-selected(self.current-index); }
+                }
+                CheckBox {
+                    text: "Include my voice";
+                    checked: Soundboard.mic-enabled;
+                    toggled => { Soundboard.mic-enabled-toggled(self.checked); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Send the mix to:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: Soundboard.output-names;
+                    current-index: Soundboard.output-index;
+                    selected => { Soundboard.output-selected(self.current-index); }
+                }
+                CheckBox {
+                    text: "Hear sounds myself";
+                    checked: Soundboard.monitor;
+                    toggled => { Soundboard.monitor-toggled(self.checked); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Voice / sounds level:"; }
+                GainSlider {
+                    horizontal-stretch: 1;
+                    minimum: 0;
+                    maximum: 2;
+                    value: Soundboard.mic-gain;
+                    moved(v) => { Soundboard.mic-gain-moved(v); }
+                }
+                Label {
+                    width: 44px;
+                    text: round(Soundboard.mic-gain * 100) + "%";
+                    color: Palette.text-soft;
+                }
+                GainSlider {
+                    horizontal-stretch: 1;
+                    minimum: 0;
+                    maximum: 2;
+                    value: Soundboard.sounds-gain;
+                    accent: Palette.good;
+                    moved(v) => { Soundboard.sounds-gain-moved(v); }
+                }
+                Label {
+                    width: 44px;
+                    text: round(Soundboard.sounds-gain * 100) + "%";
+                    color: Palette.text-soft;
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Mic in / mix out:"; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    PeakBar { peak: Soundboard.mic-peak; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    PeakBar { peak: Soundboard.out-peak; }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: #ffffff20;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Label {
+                    text: "Sounds";
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                PillButton {
+                    text: "Stop all";
+                    clicked => { Soundboard.stop-all(); }
+                }
+                PillButton {
+                    text: "Add sounds…";
+                    checked: true;
+                    clicked => { Soundboard.add-sounds(); }
+                }
+            }
+            if Soundboard.capturing-id >= 0: Label {
+                text: Soundboard.capture-error != "" ? Soundboard.capture-error : "Press the new shortcut now, for example Ctrl+Alt+1 or F13. Esc cancels, Backspace removes it.";
+                color: Soundboard.capture-error != "" ? Palette.warn : Palette.accent;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if Soundboard.sounds.length == 0: Label {
+                vertical-stretch: 1;
+                text: "No sounds yet. Click “Add sounds…” to pick WAV, MP3, OGG, FLAC or M4A files.";
+                color: Palette.text-dim;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            if Soundboard.sounds.length > 0: ScrollView {
+                vertical-stretch: 1;
+                min-height: 120px;
+                VerticalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for sound in Soundboard.sounds: Rectangle {
+                        height: 52px;
+                        border-radius: 10px;
+                        background: sound.playing ? #34d3991f : #ffffff10;
+                        border-width: 1px;
+                        border-color: sound.playing ? Palette.good : #ffffff1c;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    glyph: sound.playing ? "\u{E71A}" : "\u{E768}";
+                                    checked: sound.playing;
+                                    enabled: sound.problem == "" || sound.problem == "Only the first two minutes play";
+                                    clicked => { Soundboard.play(sound.id); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Label {
+                                    text: sound.name;
+                                    overflow: elide;
+                                    font-weight: 600;
+                                }
+                                if sound.problem != "": Label {
+                                    text: sound.problem;
+                                    color: Palette.warn;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                PillButton {
+                                    width: 130px;
+                                    text: Soundboard.capturing-id == sound.id ? "Press a key…" : sound.key != "" ? sound.key : "Set key";
+                                    checked: Soundboard.capturing-id == sound.id;
+                                    clicked => {
+                                        keys.focus();
+                                        Soundboard.set-key(sound.id);
+                                    }
+                                }
+                            }
+                            GainSlider {
+                                width: 130px;
+                                minimum: 0;
+                                maximum: 2;
+                                value: sound.volume;
+                                accent: Palette.good;
+                                moved(v) => { Soundboard.volume-moved(sound.id, v); }
+                            }
+                            Label {
+                                width: 40px;
+                                text: round(sound.volume * 100) + "%";
+                                color: Palette.text-soft;
+                                font-size: 12px;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    glyph: "\u{E74D}";
+                                    tint: Palette.text-dim;
+                                    clicked => { Soundboard.remove(sound.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component SettingsPage inherits Card {
     in property <bool> direct-mode;
     in property <string> setup-issue;
@@ -1045,6 +1375,11 @@ export component MainWindow inherits Window {
                             }
                         }
                         ChromeButton {
+                            text: "Soundboard";
+                            checked: root.active-tab == 3;
+                            clicked => { root.active-tab = 3; }
+                        }
+                        ChromeButton {
                             text: "Settings";
                             checked: root.active-tab == 2;
                             clicked => { root.active-tab = 2; }
@@ -1136,6 +1471,7 @@ export component MainWindow inherits Window {
                 set-volume(pid, v) => { root.set-session-volume(pid, v); }
                 set-mute(pid, m) => { root.set-session-mute(pid, m); }
             }
+            if root.active-tab == 3: SoundboardPage { }
             if root.active-tab == 2: SettingsPage {
                 direct-mode: root.direct-mode;
                 setup-issue: root.setup-issue;
