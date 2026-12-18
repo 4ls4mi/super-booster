@@ -82,6 +82,9 @@ impl Backend {
         let settings_path = Settings::path();
         let mut s = Settings::load(&settings_path);
         s.autostart = platform::autostart_enabled();
+        if s.autostart {
+            platform::claim_autostart();
+        }
         let route_path = settings_path.with_file_name("booster_audio_route.json");
         let (poll_tx, poll_rx) = channel();
         let mut b = Self {
@@ -116,10 +119,11 @@ impl Backend {
             keep_devices_fresh: false,
         };
 
+        b.refresh_devices();
+        b.sync_route_fallback();
         let recovery = b.route.recover();
         b.want_boost = b.s.engine_active;
         let resume = b.want_boost && recovery != Recovery::Unavailable;
-        b.refresh_devices();
         if b.s.direct_mode
             && b.s.system_audio_source.is_empty()
             && !devices::digital_source(&b.devices.outputs, &b.direct_output_id(), true).is_empty()
@@ -432,7 +436,7 @@ impl Backend {
         self.want_boost = true;
         if self.s.direct_mode
             && self.s.system_audio_source == DIGITAL_SOURCE
-            && self.route.recover() == Recovery::Unavailable
+            && { self.refresh_devices(); self.sync_route_fallback(); self.route.recover() == Recovery::Unavailable }
         {
             self.status = RESTORE_FAILED.into();
             self.ui_dirty = true;
@@ -480,7 +484,15 @@ impl Backend {
         self.pause_engine()
     }
 
+    /// The speakers or headphones boost plays through: where Windows playback goes back to
+    /// if the output it used before boosting no longer exists.
+    fn sync_route_fallback(&mut self) {
+        let out = self.direct_output_id();
+        self.route.set_fallback(&out);
+    }
+
     fn pause_engine(&mut self) -> bool {
+        self.sync_route_fallback();
         let used_digital = self.route.active();
         let restored = self.route.stop();
         self.pending_digital_source.clear();

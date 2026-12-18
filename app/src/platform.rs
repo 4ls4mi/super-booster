@@ -149,12 +149,37 @@ pub fn autostart_enabled() -> bool {
     }
 }
 
+/// The startup command for this copy of the app.
+fn autostart_command() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    format!("\"{}\" --minimized", exe.display())
+}
+
+/// When start-with-Windows is on but the entry starts another copy (such as
+/// an earlier installed version), points it at this one: the copy the user
+/// opens is the one that should start with Windows.
+pub fn claim_autostart() {
+    let Some(key) = run_key(KEY_QUERY_VALUE) else { return };
+    let mut buf = vec![0u16; 2048];
+    let mut size = (buf.len() * 2) as u32;
+    let current = unsafe {
+        let ok = RegQueryValueExW(key, APP_REG_NAME, None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut size)).is_ok();
+        let _ = RegCloseKey(key);
+        if !ok {
+            return;
+        }
+        String::from_utf16_lossy(&buf[..(size as usize / 2)]).trim_end_matches('\0').to_owned()
+    };
+    if !current.eq_ignore_ascii_case(&autostart_command()) {
+        set_autostart(true);
+    }
+}
+
 pub fn set_autostart(enabled: bool) {
     let Some(key) = run_key(KEY_SET_VALUE) else { return };
     unsafe {
         if enabled {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let cmd = format!("\"{}\" --minimized", exe.display());
+            let cmd = autostart_command();
             let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let _ = RegSetValueExW(key, APP_REG_NAME, 0, REG_SZ, Some(bytes));

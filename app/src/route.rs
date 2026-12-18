@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use windows::core::{interface, Interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -72,6 +72,22 @@ impl Policy {
         }
     }
 
+    /// Whether the output exists and is enabled. Device IDs can change, for
+    /// example when a USB headset is plugged into another port.
+    fn is_active(&self, id: &str) -> bool {
+        let Some(devices) = &self.devices else { return false };
+        if id.is_empty() {
+            return false;
+        }
+        let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            devices
+                .GetDevice(PCWSTR(wide.as_ptr()))
+                .and_then(|d| d.GetState())
+                .is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+        }
+    }
+
     fn set_default(&self, id: &str, role: ERole) -> bool {
         let Some(config) = &self.config else { return false };
         let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
@@ -106,15 +122,22 @@ pub struct WindowsAudioRoute {
     path: PathBuf,
     lock: Option<File>,
     source: String,
+    /// Where to send Windows playback if the saved previous output is gone.
+    fallback: String,
 }
 
 impl WindowsAudioRoute {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, lock: None, source: String::new() }
+        Self { path, lock: None, source: String::new(), fallback: String::new() }
     }
 
     pub fn active(&self) -> bool {
         !self.source.is_empty()
+    }
+
+    /// The output to restore to when the one saved before boosting no longer exists.
+    pub fn set_fallback(&mut self, id: &str) {
+        self.fallback = id.to_owned();
     }
 
     pub fn source(&self) -> &str {
@@ -220,7 +243,16 @@ impl WindowsAudioRoute {
             if current != rec.source {
                 continue;
             }
-            if id.is_empty() || !policy.set_default(id, ROLES[i]) || policy.default_id(ROLES[i]) != *id {
+            // The saved output is gone (unplugged, or a new ID after a restart). Use the
+            // fallback, or leave Windows as it is: never trap the user in a failed restore.
+            let id = if policy.is_active(id) {
+                id
+            } else if self.fallback != rec.source && policy.is_active(&self.fallback) {
+                &self.fallback
+            } else {
+                continue;
+            };
+            if !policy.set_default(id, ROLES[i]) || policy.default_id(ROLES[i]) != *id {
                 restored = false;
             }
         }
