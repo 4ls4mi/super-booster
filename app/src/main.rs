@@ -2,14 +2,17 @@
 #![windows_subsystem = "windows"]
 
 mod backend;
+mod notify;
 mod devices;
 mod platform;
 mod route;
 mod settings;
 mod tray;
+mod updater;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -20,6 +23,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, ModelRc, PhysicalPosi
 use backend::Backend;
 use devices::DIGITAL_SOURCE;
 use settings::MATERIALS;
+use updater::{State as UpdateState, Updater};
 
 slint::include_modules!();
 
@@ -43,6 +47,11 @@ struct App {
     hotkey_ids: [u32; 3],
     hotkeys_registered: RefCell<bool>,
     tray: RefCell<Option<tray::Tray>>,
+    update_win: UpdateWindow,
+    updater: RefCell<Updater>,
+    install_after_download: Cell<bool>,
+    toast_tx: Sender<&'static str>,
+    toast_rx: Receiver<&'static str>,
 }
 
 fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -188,6 +197,107 @@ impl App {
         self.sync_hotkeys();
     }
 
+    fn sync_updates(&self) {
+        let mut u = self.updater.borrow_mut();
+        u.dirty = false;
+        let state = match u.state {
+            UpdateState::Idle => "idle",
+            UpdateState::Checking => "checking",
+            UpdateState::Current => "current",
+            UpdateState::Available => "available",
+            UpdateState::Downloading => "downloading",
+            UpdateState::Ready => "ready",
+            UpdateState::Installing => "installing",
+            UpdateState::Error => "error",
+        };
+        let status: SharedString = u.status_text().into();
+        let m = &self.main;
+        m.set_current_version(updater::CURRENT_VERSION.into());
+        m.set_update_status(status.clone());
+        m.set_auto_install(u.auto_install());
+        m.set_auto_check(u.automatic());
+        m.set_notify_index(match u.notification_mode() {
+            "quiet" => 0,
+            "toast" => 1,
+            "dialog" => 3,
+            _ => 2,
+        });
+        m.set_update_busy(matches!(u.state, UpdateState::Checking | UpdateState::Downloading | UpdateState::Installing));
+        m.set_update_available(matches!(u.state, UpdateState::Available | UpdateState::Ready | UpdateState::Downloading));
+        let w = &self.update_win;
+        w.set_current_version(updater::CURRENT_VERSION.into());
+        w.set_version(u.version().into());
+        w.set_notes(u.release.as_ref().map(|r| r.notes.clone()).unwrap_or_default().into());
+        w.set_state(state.into());
+        w.set_status(status);
+        w.set_progress(u.progress as f32);
+    }
+
+    /// Shows the update window in the screen corner (`corner`) or centered.
+    fn show_update_window(&self, corner: bool) {
+        self.sync_updates();
+        let (cursor, work) = platform::cursor_and_work_area();
+        let _ = cursor;
+        self.update_win.show().ok();
+        let scale = self.update_win.window().scale_factor();
+        let (w, h) = ((420.0 * scale) as i32, (330.0 * scale) as i32);
+        let (x, y) = if corner {
+            (work.right - w - 16, work.bottom - h - 16)
+        } else {
+            ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2)
+        };
+        self.update_win.window().set_position(PhysicalPosition::new(x, y));
+        platform::bring_to_front(self.update_win.window());
+    }
+
+    fn handle_update_events(&self) {
+        let events = self.updater.borrow_mut().tick();
+        for event in events {
+            match event {
+                updater::Event::Offer => {
+                    let corner = self.updater.borrow().notification_mode() != "dialog";
+                    self.show_update_window(corner);
+                }
+                updater::Event::Notify(version) => {
+                    notify::show(
+                        &format!("Super Booster {version} is available"),
+                        "Open the update details to download and install it.",
+                        "update",
+                        Some(self.toast_tx.clone()),
+                    );
+                }
+                updater::Event::InstallReady => self.quit(),
+            }
+        }
+        // Continue an interactive "Update" once the download is verified.
+        if self.install_after_download.get() {
+            let state = self.updater.borrow().state;
+            if state == UpdateState::Ready {
+                self.install_after_download.set(false);
+                self.updater.borrow_mut().install();
+            } else if !matches!(state, UpdateState::Downloading) {
+                self.install_after_download.set(false);
+            }
+        }
+        while let Ok(tag) = self.toast_rx.try_recv() {
+            match tag {
+                "update" => self.show_update_window(false),
+                _ => self.show_main(),
+            }
+        }
+        // Background installs wait until nobody is looking and audio is idle.
+        let allowed = {
+            let b = self.backend.borrow();
+            let window_away = !self.main.window().is_visible() || self.main.window().is_minimized();
+            let audio_idle = !b.engine_active || b.out_l.max(b.out_r) <= 0.0001;
+            window_away && !self.mini.window().is_visible() && audio_idle
+        };
+        self.updater.borrow_mut().set_background_install_allowed(allowed);
+        if self.updater.borrow().dirty {
+            self.sync_updates();
+        }
+    }
+
     fn after_change(&self) {
         let dirty = self.backend.borrow().ui_dirty;
         if dirty {
@@ -248,6 +358,14 @@ impl App {
         self.backend.borrow_mut().save_now();
         if self.tray.borrow().is_some() {
             self.main.hide().ok();
+            if self.backend.borrow().s.show_tray_msg {
+                notify::show(
+                    "Super Booster",
+                    "Still boosting in the background. Click the tray icon for quick volume control.",
+                    "hidden",
+                    Some(self.toast_tx.clone()),
+                );
+            }
         } else {
             self.main.window().set_minimized(true);
         }
@@ -284,6 +402,7 @@ impl App {
         self.remember_geometry();
         self.backend.borrow_mut().shutdown();
         self.tray.borrow_mut().take();
+        self.update_win.hide().ok();
         self.mini.hide().ok();
         self.main.hide().ok();
         let _ = slint::quit_event_loop();
@@ -366,6 +485,63 @@ fn wire_callbacks(app: &Rc<App>) {
     on!(on_open_mini, |a| a.toggle_mini());
     on!(on_quit, |a| a.quit());
 
+    on!(on_auto_install_toggled, |a, v: bool| {
+        a.updater.borrow_mut().set_auto_install(v);
+        a.sync_updates();
+    });
+    on!(on_auto_check_toggled, |a, v: bool| {
+        a.updater.borrow_mut().set_automatic(v);
+        a.sync_updates();
+    });
+    on!(on_notify_selected, |a, i: i32| {
+        let mode = ["quiet", "toast", "notify", "dialog"].get(i as usize).copied().unwrap_or("notify");
+        a.updater.borrow_mut().set_notification_mode(mode);
+        a.sync_updates();
+    });
+    on!(on_check_updates, |a| {
+        a.updater.borrow_mut().check();
+        a.sync_updates();
+    });
+    on!(on_open_update_details, |a| a.show_update_window(false));
+    on!(on_open_releases, |_a| platform::open_shell(updater::RELEASES_PAGE));
+
+    let win = &app.update_win;
+    macro_rules! on_update {
+        ($setter:ident, |$app:ident| $body:expr) => {{
+            let weak = weak.clone();
+            win.$setter(move || {
+                if let Some($app) = weak.upgrade() {
+                    $body;
+                }
+            });
+        }};
+    }
+    on_update!(on_primary, |a| {
+        let state = a.updater.borrow().state;
+        match state {
+            UpdateState::Available => {
+                a.install_after_download.set(true);
+                a.updater.borrow_mut().download();
+            }
+            UpdateState::Ready => a.updater.borrow_mut().install(),
+            _ => a.updater.borrow_mut().check(),
+        }
+        a.sync_updates();
+    });
+    on_update!(on_later, |a| {
+        a.updater.borrow_mut().remind_later();
+        a.update_win.hide().ok();
+    });
+    on_update!(on_dismiss, |a| {
+        let busy = matches!(a.updater.borrow().state, UpdateState::Downloading | UpdateState::Installing);
+        if !busy && a.updater.borrow().state == UpdateState::Available {
+            a.updater.borrow_mut().dismiss();
+        }
+        a.update_win.hide().ok();
+    });
+    on_update!(on_open_releases, |_a| platform::open_shell(updater::RELEASES_PAGE));
+    on_update!(on_start_drag, |a| platform::start_drag(a.update_win.window()));
+
     {
         let weak = weak.clone();
         m.window().on_close_requested(move || {
@@ -407,8 +583,15 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
 
+    notify::register_app_id();
     let main = MainWindow::new()?;
     let mini = MiniWindow::new()?;
+    let update_win = UpdateWindow::new()?;
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    let (toast_tx, toast_rx) = channel();
     if let Ok(mut g) = MAIN_WEAK.lock() {
         *g = Some(main.as_weak());
     }
@@ -425,6 +608,11 @@ fn main() -> Result<(), slint::PlatformError> {
         hotkey_ids,
         hotkeys_registered: RefCell::new(false),
         tray: RefCell::new(None),
+        update_win,
+        updater: RefCell::new(Updater::new(&app_dir)),
+        install_after_download: Cell::new(false),
+        toast_tx,
+        toast_rx,
     });
     wire_callbacks(&app);
     {
@@ -438,6 +626,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     *app.tray.borrow_mut() = tray::Tray::new();
     app.sync_all();
+    app.updater.borrow_mut().start();
+    app.sync_updates();
 
     // ~30 fps meter refresh, plus tray / hotkey events. Slower while hidden.
     let meter_timer = slint::Timer::default();
@@ -452,6 +642,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 a.sync_meters();
             }
             a.after_change();
+            a.handle_update_events();
 
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.state != HotKeyState::Pressed {

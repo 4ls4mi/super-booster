@@ -9,6 +9,10 @@ build = "build.rs"
 name = "super_booster"
 path = "src/main.rs"
 
+[[bin]]
+name = "super_booster_update_helper"
+path = "src/helper/main.rs"
+
 [dependencies]
 audio_core = { path = "../audio_core" }
 slint = { version = "1.19", features = ["raw-window-handle-06"] }
@@ -32,8 +36,23 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_Globalization",
+    "Win32_System_Environment",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_Debug",
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
 ] }
 windows-core = "0.58"
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2.18"
+sha2 = "0.11.3"
+url = "2.5.9"
+tungstenite = { version = "0.30.0", features = ["native-tls"] }
 
 [build-dependencies]
 slint-build = "1.19"

@@ -38,7 +38,7 @@ WizardStyle=modern
 RestartApplications=no
 
 [Messages]
-en.WelcomeLabel2=This installs {#AppName} for your Windows account.%n%nThe app uses Qt under the GNU Lesser General Public License version 3. License texts, notices, and source links are included in the installed third-party folder.
+en.WelcomeLabel2=This installs {#AppName} for your Windows account.%n%nThe app is built with Rust and the Slint toolkit. License texts and notices for the components it uses are included in the installed third-party folder.
 
 [CustomMessages]
 CreateStartMenuShortcut=Create a Start menu shortcut
@@ -57,8 +57,28 @@ Name: "taskbarhelp"; Description: "{cm:ShowTaskbarPinHelp}"; Flags: unchecked ch
 [Files]
 Source: "{#StageDirectory}\*"; DestDir: "{app}"; Excludes: "booster_settings.json,booster_audio_route.json,booster_audio_route.json.lock,booster_update.ini"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Versions before 3.0 shipped a Qt build. Remove its libraries and plugin folders on upgrade.
+Type: files; Name: "{app}\Qt6*.dll"
+Type: files; Name: "{app}\libgcc_s_seh-1.dll"
+Type: files; Name: "{app}\libstdc++-6.dll"
+Type: files; Name: "{app}\libwinpthread-1.dll"
+Type: files; Name: "{app}\opengl32sw.dll"
+Type: files; Name: "{app}\D3Dcompiler_47.dll"
+Type: files; Name: "{app}\qt.conf"
+Type: filesandordirs; Name: "{app}\iconengines"
+Type: filesandordirs; Name: "{app}\imageformats"
+Type: filesandordirs; Name: "{app}\networkinformation"
+Type: filesandordirs; Name: "{app}\platforms"
+Type: filesandordirs; Name: "{app}\qml"
+Type: filesandordirs; Name: "{app}\styles"
+Type: filesandordirs; Name: "{app}\tls"
+Type: filesandordirs; Name: "{app}\generic"
+Type: filesandordirs; Name: "{app}\translations"
+Type: filesandordirs; Name: "{app}\third-party"
+
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExecutable}"; WorkingDir: "{app}"; Tasks: startmenu
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExecutable}"; WorkingDir: "{app}"; AppUserModelID: "SuperBooster.Audio"; Tasks: startmenu
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExecutable}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]

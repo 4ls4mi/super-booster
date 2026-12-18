@@ -136,6 +136,7 @@ try {
         $dataDigests[$file] = (Get-FileHash -LiteralPath $file).Hash
     }
 
+    # The pinned baseline is a Qt release. Runners have no GPU, so it renders in software.
     $env:QT_QUICK_BACKEND = 'software'
     $oldProcess = Start-Process -FilePath $exe -ArgumentList '--minimized' -WorkingDirectory $installDir -WindowStyle Hidden -PassThru
     if ($oldProcess.HasExited -or $oldProcess.MainModule.FileName -ine $exe) {
@@ -185,6 +186,12 @@ try {
     foreach ($file in $dataDigests.Keys) {
         if ((Get-FileHash -LiteralPath $file).Hash -cne $dataDigests[$file]) {
             throw 'The upgrade did not preserve settings or audio routing data.'
+        }
+    }
+    # Version 3 replaced the Qt build. Its libraries and plugin folders must not survive the upgrade.
+    foreach ($leftover in 'Qt6Core.dll', 'libstdc++-6.dll', 'qt.conf', 'platforms', 'qml') {
+        if (Test-Path -LiteralPath (Join-Path $installDir $leftover)) {
+            throw "The upgrade left the earlier Qt file $leftover in place."
         }
     }
     Wait-ForCondition {

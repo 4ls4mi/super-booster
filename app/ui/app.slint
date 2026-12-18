@@ -1,5 +1,5 @@
 // Super Booster user interface (Slint, GPU-rendered).
-import { ComboBox, CheckBox, ScrollView, Slider } from "std-widgets.slint";
+import { AboutSlint, ComboBox, CheckBox, ScrollView, Slider } from "std-widgets.slint";
 
 export struct SessionItem {
     pid: int,
@@ -619,6 +619,18 @@ component SettingsPage inherits Card {
     callback toggle-engine();
     callback open-mini();
     callback quit();
+    in property <string> current-version;
+    in property <string> update-status;
+    in property <bool> auto-install;
+    in property <bool> auto-check;
+    in property <int> notify-index;
+    in property <bool> update-busy;
+    callback auto-install-toggled(bool);
+    callback auto-check-toggled(bool);
+    callback notify-selected(int);
+    callback check-updates();
+    callback open-update-details();
+    callback open-releases();
 
     ScrollView {
         VerticalLayout {
@@ -744,6 +756,11 @@ component SettingsPage inherits Card {
                 checked: root.hotkeys-enabled;
                 toggled => { root.hotkeys-toggled(self.checked); }
             }
+            CheckBox {
+                text: "Show a notification when Super Booster keeps running in the background";
+                checked: root.show-tray-msg;
+                toggled => { root.tray-msg-toggled(self.checked); }
+            }
             HorizontalLayout {
                 spacing: 10px;
                 alignment: end;
@@ -754,6 +771,79 @@ component SettingsPage inherits Card {
                 PillButton {
                     text: "Quit Completely";
                     clicked => { root.quit(); }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: #ffffff20;
+            }
+            Label {
+                text: "Updates";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            Label {
+                text: "Installed version " + root.current-version + " · " + root.update-status;
+                color: Palette.text-soft;
+                wrap: word-wrap;
+            }
+            CheckBox {
+                text: "Automatically install updates (waits until the window is hidden and audio is idle)";
+                checked: root.auto-install;
+                toggled => { root.auto-install-toggled(self.checked); }
+            }
+            CheckBox {
+                text: "Check for updates automatically";
+                enabled: !root.auto-install;
+                checked: root.auto-check || root.auto-install;
+                toggled => { root.auto-check-toggled(self.checked); }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Notify me using:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    enabled: root.auto-check && !root.auto-install;
+                    model: ["Quiet · check without a notification", "Corner popup", "Windows notification and corner popup", "Update details window"];
+                    current-index: root.notify-index;
+                    selected => { root.notify-selected(self.current-index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                PillButton {
+                    text: "Check now";
+                    enabled: !root.update-busy;
+                    clicked => { root.check-updates(); }
+                }
+                PillButton {
+                    text: "Details";
+                    clicked => { root.open-update-details(); }
+                }
+                PillButton {
+                    text: "GitHub releases";
+                    clicked => { root.open-releases(); }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: #ffffff20;
+            }
+            Label {
+                text: "About";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            Label {
+                text: "Super Booster " + root.current-version + " · license texts for the components it uses are in the third-party folder next to the app.";
+                color: Palette.text-soft;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                AboutSlint {
+                    max-height: 140px;
                 }
             }
         }
@@ -856,6 +946,20 @@ export component MainWindow inherits Window {
     callback open-mini();
     callback quit();
 
+    in property <string> current-version;
+    in property <string> update-status;
+    in property <bool> auto-install;
+    in property <bool> auto-check: true;
+    in property <int> notify-index: 2;
+    in property <bool> update-busy;
+    in property <bool> update-available;
+    callback auto-install-toggled(bool);
+    callback auto-check-toggled(bool);
+    callback notify-selected(int);
+    callback check-updates();
+    callback open-update-details();
+    callback open-releases();
+
     // Tint over the system backdrop (Acrylic / Mica is drawn by the Windows compositor).
     Rectangle {
         border-radius: root.maximized-state ? 0 : 12px;
@@ -944,6 +1048,21 @@ export component MainWindow inherits Window {
                             text: "Settings";
                             checked: root.active-tab == 2;
                             clicked => { root.active-tab = 2; }
+                        }
+                    }
+                }
+                if root.update-available: Rectangle {
+                    height: 44px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    background: #34d39926;
+                    border-width: 1px;
+                    border-color: Palette.good;
+                    HorizontalLayout {
+                        padding: 4px;
+                        ChromeButton {
+                            text: "Update ready";
+                            clicked => { root.open-update-details(); }
                         }
                     }
                 }
@@ -1047,6 +1166,18 @@ export component MainWindow inherits Window {
                 toggle-engine => { root.toggle-engine(); }
                 open-mini => { root.open-mini(); }
                 quit => { root.quit(); }
+                current-version: root.current-version;
+                update-status: root.update-status;
+                auto-install: root.auto-install;
+                auto-check: root.auto-check;
+                notify-index: root.notify-index;
+                update-busy: root.update-busy;
+                auto-install-toggled(v) => { root.auto-install-toggled(v); }
+                auto-check-toggled(v) => { root.auto-check-toggled(v); }
+                notify-selected(i) => { root.notify-selected(i); }
+                check-updates => { root.check-updates(); }
+                open-update-details => { root.open-update-details(); }
+                open-releases => { root.open-releases(); }
             }
         }
 
@@ -1157,6 +1288,117 @@ export component MiniWindow inherits Window {
             PillButton {
                 text: "✕";
                 clicked => { root.close-popup(); }
+            }
+        }
+    }
+}
+
+// Update offer and progress window (corner popup or centered details).
+export component UpdateWindow inherits Window {
+    title: "Super Booster update";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: 420px;
+    height: 330px;
+    default-font-family: "Segoe UI Variable Text";
+
+    in property <string> current-version;
+    in property <string> version;
+    in property <string> notes;
+    in property <string> state;
+    in property <string> status;
+    in property <float> progress;
+    callback primary();
+    callback later();
+    callback dismiss();
+    callback open-releases();
+    callback start-drag();
+
+    Rectangle {
+        border-radius: 14px;
+        background: #0b1220;
+        border-width: 1px;
+        border-color: #ffffff33;
+    }
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+        TouchArea {
+            height: 44px;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.start-drag();
+                }
+            }
+            HorizontalLayout {
+                VerticalLayout {
+                    alignment: center;
+                    Label {
+                        text: root.version == "" ? "Super Booster updates" : "Super Booster " + root.version + " is available";
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Label {
+                        text: "Installed: " + root.current-version;
+                        color: Palette.text-dim;
+                        font-size: 11px;
+                    }
+                }
+                CaptionButton {
+                    y: (parent.height - self.height) / 2;
+                    glyph: "\u{E8BB}";
+                    danger: true;
+                    clicked => { root.dismiss(); }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            background: #ffffff0d;
+            ScrollView {
+                Label {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    text: root.notes == "" ? "Release notes will appear here when an update is found." : root.notes;
+                    color: Palette.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
+            }
+        }
+        if root.state == "downloading" || root.state == "installing": PeakBar {
+            peak: root.progress;
+        }
+        Label {
+            text: root.status;
+            color: root.state == "error" ? Palette.warn : Palette.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            PillButton {
+                text: "Release page";
+                clicked => { root.open-releases(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            PillButton {
+                text: "Later";
+                enabled: root.version != "";
+                clicked => { root.later(); }
+            }
+            PillButton {
+                checked: true;
+                text: root.state == "ready" ? "Install now"
+                    : root.state == "downloading" ? "Downloading…"
+                    : root.state == "installing" ? "Installing…"
+                    : root.state == "available" ? "Update"
+                    : "Check again";
+                enabled: root.state != "downloading" && root.state != "installing" && root.state != "checking";
+                clicked => { root.primary(); }
             }
         }
     }
