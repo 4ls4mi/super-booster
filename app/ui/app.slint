@@ -1,5 +1,5 @@
 // Super Booster user interface (Slint, GPU-rendered).
-import { AboutSlint, ComboBox, CheckBox, ScrollView, Slider } from "std-widgets.slint";
+import { AboutSlint, ComboBox, CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 
 export struct SessionItem {
     pid: int,
@@ -594,8 +594,14 @@ export struct SoundItem {
     name: string,
     key: string,
     volume: float,
+    looping: bool,
     playing: bool,
+    loading: bool,
     problem: string,
+    image: image,
+    has-image: bool,
+    tint: color,
+    group: string,
 }
 
 // Soundboard state, set from Rust through `global::<Soundboard>()`.
@@ -614,12 +620,24 @@ export global Soundboard {
     in property <float> sounds-gain: 0.8;
     in property <float> mic-peak;
     in property <float> out-peak;
+    // Tiles on the page shown, and the pages to choose from.
     in property <[SoundItem]> sounds;
+    in property <int> total-sounds;
+    in property <[string]> pages;
+    in property <int> page-index;
+    // Folder behind the page shown ("" when the page is not a folder).
+    in property <string> page-folder;
     in property <int> capturing-id: -1;
     in property <string> capture-error;
     in property <bool> effect-installed;
     in property <bool> effect-busy;
     in property <string> effect-message;
+    // Tile open in the editor (-1: none).
+    in property <int> selected-id: -1;
+    in property <SoundItem> selected;
+    in property <string> selected-path;
+    in property <bool> selected-custom-image;
+    in property <bool> widget-visible;
     callback install-effect();
     callback remove-effect();
     callback toggled(bool);
@@ -630,13 +648,24 @@ export global Soundboard {
     callback mic-gain-moved(float);
     callback sounds-gain-moved(float);
     callback add-sounds();
+    callback import-folder();
+    callback remove-folder();
+    callback open-folder();
+    callback page-selected(int);
     callback stop-all();
     callback play(int);
+    callback edit(int);
+    callback close-editor();
+    callback rename(int, string);
+    callback pick-image(int);
+    callback clear-image(int);
+    callback loop-toggled(int, bool);
     callback remove(int);
     callback volume-moved(int, float);
     callback set-key(int);
     callback key-captured(string, bool, bool, bool, bool);
     callback cancel-key();
+    callback widget-toggled(bool);
 }
 
 component IconButton inherits Rectangle {
@@ -644,16 +673,17 @@ component IconButton inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <color> tint: Palette.text;
+    in property <length> size: 34px;
     callback clicked;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
+    width: size;
+    height: size;
+    border-radius: size * 0.27;
     background: checked ? #34d39940 : touch.pressed ? #ffffff30 : touch.has-hover ? Palette.control-hover : Palette.control;
     opacity: enabled ? 1 : 0.4;
     Text {
         text: root.glyph;
         font-family: "Segoe Fluent Icons";
-        font-size: 14px;
+        font-size: root.size * 0.41;
         color: root.checked ? Palette.good : root.tint;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -664,7 +694,212 @@ component IconButton inherits Rectangle {
     }
 }
 
+// One Stream Deck style key: picture (or colour and note) with the name on it.
+component SoundTile inherits Rectangle {
+    in property <SoundItem> sound;
+    in property <bool> selected;
+    in property <bool> compact;
+    in property <bool> dim;
+    callback clicked;
+    callback edit;
+    property <bool> hovered: touch.has-hover || edit-touch.has-hover;
+    property <length> radius: compact ? 10px : 14px;
+    property <length> label-size: compact ? clamp(root.height * 0.13, 9px, 13px) : 12px;
+    border-radius: radius;
+    clip: true;
+    opacity: dim ? 0.55 : sound.problem != "" && sound.problem != "Only the first two minutes play" ? 0.6 : 1;
+    background: @linear-gradient(150deg, sound.tint 0%, sound.tint.darker(55%) 100%);
+
+    if sound.has-image: Image {
+        width: parent.width;
+        height: parent.height;
+        source: sound.image;
+        image-fit: cover;
+    }
+    if !sound.has-image: Text {
+        y: root.height * 0.12;
+        width: root.width;
+        height: root.height * 0.42;
+        text: "\u{E8D6}";
+        font-family: "Segoe Fluent Icons";
+        font-size: root.height * 0.28;
+        color: #ffffffb8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    // Shade under the name so it reads on any picture.
+    Rectangle {
+        y: root.height * 0.42;
+        height: root.height * 0.58;
+        background: @linear-gradient(180deg, #00000000 0%, #000000d0 100%);
+    }
+    Text {
+        x: 6px;
+        width: root.width - 12px;
+        height: root.label-size * 2.7;
+        y: root.height - self.height - (root.compact ? 3px : 6px);
+        text: sound.name;
+        color: white;
+        font-size: root.label-size;
+        font-weight: 600;
+        wrap: word-wrap;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: bottom;
+    }
+    if sound.key != "" && root.width >= 56px: Rectangle {
+        x: 4px;
+        y: 4px;
+        height: root.compact ? 16px : 18px;
+        width: min(key-text.preferred-width + 8px, root.width - (sound.looping ? 26px : 8px));
+        border-radius: 5px;
+        background: #000000a8;
+        key-text := Text {
+            width: parent.width - 8px;
+            text: sound.key;
+            color: #e2e8f0;
+            font-size: root.compact ? 9px : 10px;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if sound.looping && root.width >= 40px: Rectangle {
+        x: root.width - self.width - 4px;
+        y: 4px;
+        width: root.compact ? 16px : 20px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #000000a8;
+        Text {
+            text: "\u{E8EE}";
+            font-family: "Segoe Fluent Icons";
+            font-size: root.compact ? 9px : 11px;
+            color: sound.playing ? Palette.good : white;
+        }
+    }
+    if sound.problem != "" && sound.problem != "Only the first two minutes play": Rectangle {
+        x: root.width - 25px;
+        y: 5px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #000000b0;
+        Text {
+            text: "\u{E7BA}";
+            font-family: "Segoe Fluent Icons";
+            font-size: 11px;
+            color: Palette.warn;
+        }
+    }
+    if sound.loading: Rectangle {
+        background: #00000060;
+        Text {
+            text: "Loading…";
+            color: white;
+            font-size: 11px;
+        }
+    }
+    // Hover, press and play feedback.
+    Rectangle {
+        background: touch.pressed ? #00000048 : root.hovered ? #ffffff1c : sound.playing ? #34d39926 : transparent;
+        animate background { duration: 90ms; }
+    }
+    Rectangle {
+        border-radius: root.radius;
+        border-width: sound.playing ? 3px : root.selected ? 2px : 1px;
+        border-color: sound.playing ? Palette.good : root.selected ? Palette.accent : #ffffff26;
+        animate border-color { duration: 120ms; }
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.edit();
+            }
+        }
+    }
+    // Edit button, shown on hover in the app (not in the widget).
+    Rectangle {
+        x: root.width - 31px;
+        y: 5px;
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        visible: !root.compact && root.hovered;
+        background: edit-touch.has-hover ? #38bdf8 : #000000b0;
+        Text {
+            text: "\u{E70F}";
+            font-family: "Segoe Fluent Icons";
+            font-size: 12px;
+            color: white;
+        }
+        edit-touch := TouchArea {
+            enabled: !root.compact;
+            clicked => { root.edit(); }
+        }
+    }
+}
+
+// Tiles laid out in rows. With `columns` set the tiles keep `cell` as their
+// size; otherwise as many columns fit as allow tiles of at least `cell`, and
+// the tiles grow to fill the width.
+component TileGrid inherits ScrollView {
+    in property <[SoundItem]> tiles;
+    in property <length> cell: 104px;
+    in property <length> gap: 10px;
+    in property <int> columns: 0;
+    // Room kept free on the right for the scroll bar.
+    in property <length> gutter: 0;
+    in property <int> selected-id: -1;
+    in property <bool> compact;
+    in property <bool> dim;
+    callback play(int);
+    callback edit(int);
+    property <int> cols: root.columns > 0 ? root.columns : max(1, floor((root.visible-width - root.gutter + root.gap) / (root.cell + root.gap)));
+    property <length> size: root.columns > 0 ? root.cell : (root.visible-width - root.gutter - (root.cols - 1) * root.gap) / root.cols;
+    content-width: root.visible-width;
+    content-height: ceil(root.tiles.length / root.cols) * (root.size + root.gap) - root.gap;
+    for sound[i] in root.tiles: SoundTile {
+        x: mod(i, root.cols) * (root.size + root.gap);
+        y: floor(i / root.cols) * (root.size + root.gap);
+        width: root.size;
+        height: root.size;
+        sound: sound;
+        compact: root.compact;
+        dim: root.dim;
+        selected: sound.id == root.selected-id;
+        clicked => { root.play(sound.id); }
+        edit => { root.edit(sound.id); }
+    }
+}
+
+component PageChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback clicked;
+    height: 28px;
+    width: min(chip-label.preferred-width + 22px, 200px);
+    border-radius: 14px;
+    background: checked ? #38bdf840 : touch.has-hover ? Palette.control-hover : Palette.control;
+    border-width: 1px;
+    border-color: checked ? Palette.accent : #ffffff22;
+    chip-label := Text {
+        width: parent.width - 16px;
+        text: root.text;
+        color: root.checked ? Palette.text : Palette.text-soft;
+        font-size: 12px;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 component SoundboardPage inherits Card {
+    property <bool> setup-open: false;
     keys := FocusScope {
         key-pressed(event) => {
             if (Soundboard.capturing-id >= 0) {
@@ -690,10 +925,26 @@ component SoundboardPage inherits Card {
                         font-weight: 700;
                     }
                     Label {
-                        text: "Mix sounds into your microphone. People in your call hear your voice and the sounds.";
-                        color: Palette.text-dim;
+                        text: Soundboard.status;
+                        color: Soundboard.enabled && !Soundboard.running ? Palette.warn : Palette.text-dim;
                         font-size: 12px;
                         wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PillButton {
+                        text: root.setup-open ? "Hide audio setup" : "Audio setup";
+                        checked: root.setup-open;
+                        clicked => { root.setup-open = !root.setup-open; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PillButton {
+                        text: Soundboard.widget-visible ? "Hide desktop widget" : "Desktop widget";
+                        checked: Soundboard.widget-visible;
+                        clicked => { Soundboard.widget-toggled(!Soundboard.widget-visible); }
                     }
                 }
                 Toggle {
@@ -703,103 +954,100 @@ component SoundboardPage inherits Card {
                     toggled(v) => { Soundboard.toggled(v); }
                 }
             }
-            Label {
-                text: Soundboard.status;
-                color: Soundboard.enabled && !Soundboard.running ? Palette.warn : Palette.text-soft;
-                font-size: 12px;
-                wrap: word-wrap;
-            }            HorizontalLayout {
+            if root.setup-open: VerticalLayout {
                 spacing: 10px;
-                FieldLabel { text: "Mic effect:"; }
-                Label {
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                    text: Soundboard.effect-message;
-                    color: Soundboard.effect-installed ? Palette.good : Palette.text-soft;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-                PillButton {
-                    text: Soundboard.effect-busy ? "Working…" : Soundboard.effect-installed ? "Remove" : "Install mic effect";
-                    checked: !Soundboard.effect-installed;
-                    clicked => {
-                        if (!Soundboard.effect-busy) {
-                            if (Soundboard.effect-installed) { Soundboard.remove-effect(); } else { Soundboard.install-effect(); }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Mic effect:"; }
+                    Label {
+                        horizontal-stretch: 1;
+                        text: Soundboard.effect-message;
+                        color: Soundboard.effect-installed ? Palette.good : Palette.text-soft;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    PillButton {
+                        text: Soundboard.effect-busy ? "Working…" : Soundboard.effect-installed ? "Remove" : "Install mic effect";
+                        checked: !Soundboard.effect-installed;
+                        clicked => {
+                            if (!Soundboard.effect-busy) {
+                                if (Soundboard.effect-installed) { Soundboard.remove-effect(); } else { Soundboard.install-effect(); }
+                            }
                         }
                     }
                 }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                FieldLabel { text: "Your microphone:"; }
-                ComboBox {
-                    horizontal-stretch: 1;
-                    model: Soundboard.mic-names;
-                    current-index: Soundboard.mic-index;
-                    selected => { Soundboard.mic-selected(self.current-index); }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Your microphone:"; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: Soundboard.mic-names;
+                        current-index: Soundboard.mic-index;
+                        selected => { Soundboard.mic-selected(self.current-index); }
+                    }
+                    CheckBox {
+                        text: "Include my voice";
+                        checked: Soundboard.mic-enabled;
+                        toggled => { Soundboard.mic-enabled-toggled(self.checked); }
+                    }
                 }
-                CheckBox {
-                    text: "Include my voice";
-                    checked: Soundboard.mic-enabled;
-                    toggled => { Soundboard.mic-enabled-toggled(self.checked); }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Send the mix to:"; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: Soundboard.output-names;
+                        current-index: Soundboard.output-index;
+                        selected => { Soundboard.output-selected(self.current-index); }
+                    }
+                    CheckBox {
+                        text: "Hear sounds myself";
+                        checked: Soundboard.monitor;
+                        toggled => { Soundboard.monitor-toggled(self.checked); }
+                    }
                 }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                FieldLabel { text: "Send the mix to:"; }
-                ComboBox {
-                    horizontal-stretch: 1;
-                    model: Soundboard.output-names;
-                    current-index: Soundboard.output-index;
-                    selected => { Soundboard.output-selected(self.current-index); }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Voice / sounds level:"; }
+                    GainSlider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 2;
+                        value: Soundboard.mic-gain;
+                        moved(v) => { Soundboard.mic-gain-moved(v); }
+                    }
+                    Label {
+                        width: 44px;
+                        text: round(Soundboard.mic-gain * 100) + "%";
+                        color: Palette.text-soft;
+                    }
+                    GainSlider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 2;
+                        value: Soundboard.sounds-gain;
+                        accent: Palette.good;
+                        moved(v) => { Soundboard.sounds-gain-moved(v); }
+                    }
+                    Label {
+                        width: 44px;
+                        text: round(Soundboard.sounds-gain * 100) + "%";
+                        color: Palette.text-soft;
+                    }
                 }
-                CheckBox {
-                    text: "Hear sounds myself";
-                    checked: Soundboard.monitor;
-                    toggled => { Soundboard.monitor-toggled(self.checked); }
-                }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                FieldLabel { text: "Voice / sounds level:"; }
-                GainSlider {
-                    horizontal-stretch: 1;
-                    minimum: 0;
-                    maximum: 2;
-                    value: Soundboard.mic-gain;
-                    moved(v) => { Soundboard.mic-gain-moved(v); }
-                }
-                Label {
-                    width: 44px;
-                    text: round(Soundboard.mic-gain * 100) + "%";
-                    color: Palette.text-soft;
-                }
-                GainSlider {
-                    horizontal-stretch: 1;
-                    minimum: 0;
-                    maximum: 2;
-                    value: Soundboard.sounds-gain;
-                    accent: Palette.good;
-                    moved(v) => { Soundboard.sounds-gain-moved(v); }
-                }
-                Label {
-                    width: 44px;
-                    text: round(Soundboard.sounds-gain * 100) + "%";
-                    color: Palette.text-soft;
-                }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                FieldLabel { text: "Mic in / mix out:"; }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    PeakBar { peak: Soundboard.mic-peak; }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    PeakBar { peak: Soundboard.out-peak; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    FieldLabel { text: "Mic in / mix out:"; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        PeakBar { peak: Soundboard.mic-peak; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        PeakBar { peak: Soundboard.out-peak; }
+                    }
                 }
             }
             Rectangle {
@@ -808,20 +1056,58 @@ component SoundboardPage inherits Card {
             }
             HorizontalLayout {
                 spacing: 8px;
-                Label {
-                    text: "Sounds";
-                    font-size: 15px;
-                    font-weight: 700;
+                Flickable {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    content-width: chips.preferred-width;
+                    interactive: chips.preferred-width > self.width;
+                    chips := HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for page[i] in Soundboard.pages: PageChip {
+                            y: 1px;
+                            text: page;
+                            checked: i == Soundboard.page-index;
+                            clicked => { Soundboard.page-selected(i); }
+                        }
+                    }
                 }
-                Rectangle { horizontal-stretch: 1; }
                 PillButton {
                     text: "Stop all";
                     clicked => { Soundboard.stop-all(); }
                 }
                 PillButton {
                     text: "Add sounds…";
-                    checked: true;
                     clicked => { Soundboard.add-sounds(); }
+                }
+                PillButton {
+                    text: "Import folder…";
+                    checked: true;
+                    clicked => { Soundboard.import-folder(); }
+                }
+            }
+            if Soundboard.page-folder != "": HorizontalLayout {
+                spacing: 8px;
+                Label {
+                    horizontal-stretch: 1;
+                    text: "Following " + Soundboard.page-folder + ". Sounds you add to or delete from this folder update here. A picture with the same name as a sound (horn.mp3 + horn.png) becomes its tile.";
+                    color: Palette.text-dim;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PillButton {
+                        text: "Open folder";
+                        clicked => { Soundboard.open-folder(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PillButton {
+                        text: "Remove folder";
+                        clicked => { Soundboard.remove-folder(); }
+                    }
                 }
             }
             if Soundboard.capturing-id >= 0: Label {
@@ -832,85 +1118,118 @@ component SoundboardPage inherits Card {
             }
             if Soundboard.sounds.length == 0: Label {
                 vertical-stretch: 1;
-                text: "No sounds yet. Click “Add sounds…” to pick WAV, MP3, OGG, FLAC or M4A files.";
+                text: Soundboard.total-sounds == 0
+                    ? "No sounds yet. Click “Import folder…” to turn a folder of sounds into tiles, or “Add sounds…” to add files one by one (WAV, MP3, OGG, FLAC or M4A)."
+                    : "No sounds on this page.";
                 color: Palette.text-dim;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
-            if Soundboard.sounds.length > 0: ScrollView {
+            if Soundboard.sounds.length > 0: TileGrid {
                 vertical-stretch: 1;
                 min-height: 120px;
-                VerticalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    for sound in Soundboard.sounds: Rectangle {
-                        height: 52px;
-                        border-radius: 10px;
-                        background: sound.playing ? #34d3991f : #ffffff10;
-                        border-width: 1px;
-                        border-color: sound.playing ? Palette.good : #ffffff1c;
+                tiles: Soundboard.sounds;
+                cell: 112px;
+                gutter: 14px;
+                selected-id: Soundboard.selected-id;
+                play(id) => { Soundboard.play(id); }
+                edit(id) => { Soundboard.edit(id); }
+            }
+            if Soundboard.sounds.length > 0 && Soundboard.selected-id < 0: Label {
+                text: "Click a tile to play it, click again to stop. Right-click a tile (or its pencil) to rename it, loop it, or give it a picture or a key.";
+                color: Palette.text-dim;
+                font-size: 11px;
+                horizontal-alignment: center;
+            }
+            // Editor for the selected tile.
+            if Soundboard.selected-id >= 0: Rectangle {
+                height: 112px;
+                border-radius: 12px;
+                background: #ffffff0d;
+                border-width: 1px;
+                border-color: #ffffff1c;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 12px;
+                    SoundTile {
+                        width: 92px;
+                        height: 92px;
+                        sound: Soundboard.selected;
+                        compact: true;
+                        clicked => { Soundboard.play(Soundboard.selected-id); }
+                    }
+                    VerticalLayout {
+                        spacing: 8px;
+                        horizontal-stretch: 1;
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    glyph: sound.playing ? "\u{E71A}" : "\u{E768}";
-                                    checked: sound.playing;
-                                    enabled: sound.problem == "" || sound.problem == "Only the first two minutes play";
-                                    clicked => { Soundboard.play(sound.id); }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
+                            spacing: 8px;
+                            name-edit := LineEdit {
                                 horizontal-stretch: 1;
-                                Label {
-                                    text: sound.name;
-                                    overflow: elide;
-                                    font-weight: 600;
-                                }
-                                if sound.problem != "": Label {
-                                    text: sound.problem;
-                                    color: Palette.warn;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                }
+                                placeholder-text: "Tile name";
+                                property <int> for-id: Soundboard.selected-id;
+                                init => { self.text = Soundboard.selected.name; }
+                                changed for-id => { self.text = Soundboard.selected.name; }
+                                edited(text) => { Soundboard.rename(Soundboard.selected-id, text); }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                PillButton {
-                                    width: 130px;
-                                    text: Soundboard.capturing-id == sound.id ? "Press a key…" : sound.key != "" ? sound.key : "Set key";
-                                    checked: Soundboard.capturing-id == sound.id;
-                                    clicked => {
-                                        keys.focus();
-                                        Soundboard.set-key(sound.id);
-                                    }
+                            PillButton {
+                                width: 150px;
+                                text: Soundboard.capturing-id == Soundboard.selected-id ? "Press a key…" : Soundboard.selected.key != "" ? "Key: " + Soundboard.selected.key : "Set key";
+                                checked: Soundboard.capturing-id == Soundboard.selected-id;
+                                clicked => {
+                                    keys.focus();
+                                    Soundboard.set-key(Soundboard.selected-id);
                                 }
                             }
-                            GainSlider {
-                                width: 130px;
-                                minimum: 0;
-                                maximum: 2;
-                                value: sound.volume;
-                                accent: Palette.good;
-                                moved(v) => { Soundboard.volume-moved(sound.id, v); }
+                            IconButton {
+                                glyph: "\u{E8BB}";
+                                tint: Palette.text-dim;
+                                clicked => { Soundboard.close-editor(); }
                             }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
                             Label {
-                                width: 40px;
-                                text: round(sound.volume * 100) + "%";
+                                text: "Volume";
                                 color: Palette.text-soft;
                                 font-size: 12px;
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    glyph: "\u{E74D}";
-                                    tint: Palette.text-dim;
-                                    clicked => { Soundboard.remove(sound.id); }
-                                }
+                            GainSlider {
+                                horizontal-stretch: 1;
+                                minimum: 0;
+                                maximum: 2;
+                                value: Soundboard.selected.volume;
+                                accent: Palette.good;
+                                moved(v) => { Soundboard.volume-moved(Soundboard.selected-id, v); }
                             }
+                            Label {
+                                width: 40px;
+                                text: round(Soundboard.selected.volume * 100) + "%";
+                                color: Palette.text-soft;
+                                font-size: 12px;
+                            }
+                            PillButton {
+                                text: Soundboard.selected.looping ? "Loop: on" : "Loop: off";
+                                checked: Soundboard.selected.looping;
+                                clicked => { Soundboard.loop-toggled(Soundboard.selected-id, !Soundboard.selected.looping); }
+                            }
+                            PillButton {
+                                text: Soundboard.selected.has-image ? "Change picture…" : "Picture…";
+                                clicked => { Soundboard.pick-image(Soundboard.selected-id); }
+                            }
+                            if Soundboard.selected-custom-image: PillButton {
+                                text: "No picture";
+                                clicked => { Soundboard.clear-image(Soundboard.selected-id); }
+                            }
+                            PillButton {
+                                text: "Remove tile";
+                                clicked => { Soundboard.remove(Soundboard.selected-id); }
+                            }
+                        }
+                        Label {
+                            text: Soundboard.selected.problem != "" ? Soundboard.selected.problem : Soundboard.selected-path;
+                            color: Soundboard.selected.problem != "" ? Palette.warn : Palette.text-dim;
+                            font-size: 11px;
+                            overflow: elide;
                         }
                     }
                 }
@@ -1735,6 +2054,220 @@ export component UpdateWindow inherits Window {
                     : "Check again";
                 enabled: root.state != "downloading" && root.state != "installing" && root.state != "checking";
                 clicked => { root.primary(); }
+            }
+        }
+    }
+}
+
+// Stream Deck style soundboard that floats on the desktop, above other windows.
+// When the mouse is away it can shrink to a small button (Rust decides when).
+export component SoundboardWidget inherits Window {
+    title: "Super Booster Soundboard";
+    no-frame: true;
+    always-on-top: root.pinned;
+    background: transparent;
+    default-font-family: "Segoe UI Variable Text";
+
+    in property <[SoundItem]> tiles;
+    in property <[string]> pages;
+    in property <int> page-index;
+    in property <int> columns: 4;
+    in property <length> tile: 64px;
+    in property <bool> pinned: true;
+    in property <bool> enabled;
+    in property <bool> running;
+    in property <string> status;
+    in property <bool> collapsed;
+    in property <bool> auto-hide: true;
+    in property <bool> any-playing;
+    in-out property <bool> tuning;
+    callback play(int);
+    callback stop-all();
+    callback toggled(bool);
+    callback page-step(int);
+    callback columns-step(int);
+    callback tile-step(int);
+    callback pin-toggled(bool);
+    callback auto-hide-toggled(bool);
+    callback open-main();
+    callback close-widget();
+    callback start-drag();
+
+    // Size of the collapsed button.
+    out property <length> handle: 40px;
+    property <length> gap: 6px;
+    property <length> pad: 8px;
+    property <int> max-rows: 5;
+    // No empty columns when there are fewer sounds than columns.
+    property <int> cols: max(1, min(root.columns, root.tiles.length));
+    property <int> rows: max(1, ceil(root.tiles.length / root.cols));
+    property <length> grid-width: root.cols * (root.tile + root.gap) - root.gap;
+    property <length> grid-height: min(root.rows, root.max-rows) * (root.tile + root.gap) - root.gap;
+    property <bool> show-pager: root.pages.length > 1;
+    property <bool> show-status: !root.running;
+    out property <length> full-width: max(root.grid-width + 2 * root.pad, root.tuning ? 250px : 200px);
+    out property <length> full-height: 2 * root.pad + 26px + (root.tuning ? 64px : 0) + (root.show-pager ? 30px : 0) + 6px + root.grid-height + (root.show-status ? 22px : 0);
+    width: root.collapsed ? root.handle : root.full-width;
+    height: root.collapsed ? root.handle : root.full-height;
+
+    if root.collapsed: Rectangle {
+        border-radius: 12px;
+        background: handle-touch.has-hover ? #0b1220f0 : #0b1220a0;
+        border-width: 1px;
+        border-color: root.any-playing ? Palette.good : #ffffff40;
+        opacity: handle-touch.has-hover || root.any-playing ? 1 : 0.6;
+        Text {
+            text: "\u{E8D6}";
+            font-family: "Segoe Fluent Icons";
+            font-size: 17px;
+            color: root.any-playing ? Palette.good : root.running ? Palette.text : Palette.text-dim;
+        }
+        handle-touch := TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.start-drag();
+                }
+            }
+        }
+    }
+    if !root.collapsed: Rectangle {
+        border-radius: 12px;
+        background: #0b1220e8;
+        border-width: 1px;
+        border-color: #ffffff33;
+        VerticalLayout {
+            padding: root.pad;
+            spacing: 0;
+            // Title bar: drag to move.
+            HorizontalLayout {
+                height: 26px;
+                spacing: 3px;
+                TouchArea {
+                    horizontal-stretch: 1;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.start-drag();
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: root.running ? Palette.good : root.enabled ? Palette.warn : #64748b;
+                        }
+                        Text {
+                            text: "Sounds";
+                            color: Palette.text-soft;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                IconButton { y: 2px; size: 22px; glyph: "\u{E7E8}"; checked: root.enabled; clicked => { root.toggled(!root.enabled); } }
+                IconButton { y: 2px; size: 22px; glyph: "\u{E71A}"; clicked => { root.stop-all(); } }
+                IconButton {
+                    y: 2px;
+                    size: 22px;
+                    glyph: "\u{E713}";
+                    tint: root.tuning ? Palette.accent : Palette.text;
+                    clicked => { root.tuning = !root.tuning; }
+                }
+                IconButton { y: 2px; size: 22px; glyph: "\u{E8A7}"; clicked => { root.open-main(); } }
+                IconButton { y: 2px; size: 22px; glyph: "\u{E8BB}"; clicked => { root.close-widget(); } }
+            }
+            if root.tuning: VerticalLayout {
+                height: 64px;
+                padding-top: 6px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 3px;
+                    Text { text: "Columns"; color: Palette.text-soft; font-size: 11px; vertical-alignment: center; }
+                    IconButton { size: 22px; glyph: "\u{E738}"; clicked => { root.columns-step(-1); } }
+                    Text {
+                        width: 16px;
+                        text: root.columns;
+                        color: Palette.text;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    IconButton { size: 22px; glyph: "\u{E710}"; clicked => { root.columns-step(1); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text { text: "Size"; color: Palette.text-soft; font-size: 11px; vertical-alignment: center; }
+                    IconButton { size: 22px; glyph: "\u{E738}"; clicked => { root.tile-step(-8); } }
+                    IconButton { size: 22px; glyph: "\u{E710}"; clicked => { root.tile-step(8); } }
+                }
+                HorizontalLayout {
+                    spacing: 3px;
+                    IconButton {
+                        size: 22px;
+                        glyph: root.auto-hide ? "\u{E73E}" : "";
+                        checked: root.auto-hide;
+                        clicked => { root.auto-hide-toggled(!root.auto-hide); }
+                    }
+                    Text { text: "Shrink when the mouse leaves"; color: Palette.text-soft; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                    Rectangle { horizontal-stretch: 1; }
+                    IconButton {
+                        size: 22px;
+                        glyph: root.pinned ? "\u{E718}" : "\u{E77A}";
+                        tint: root.pinned ? Palette.accent : Palette.text-dim;
+                        clicked => { root.pin-toggled(!root.pinned); }
+                    }
+                    Text { text: "On top"; color: Palette.text-soft; font-size: 11px; vertical-alignment: center; }
+                }
+            }
+            if root.show-pager: HorizontalLayout {
+                height: 30px;
+                padding-top: 6px;
+                spacing: 3px;
+                IconButton { size: 22px; glyph: "\u{E76B}"; clicked => { root.page-step(-1); } }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.pages[root.page-index];
+                    color: Palette.text-soft;
+                    font-size: 11px;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                IconButton { size: 22px; glyph: "\u{E76C}"; clicked => { root.page-step(1); } }
+            }
+            Rectangle { height: 6px; }
+            Rectangle {
+                height: root.grid-height;
+                if root.tiles.length == 0: Text {
+                    text: "No sounds here. Open the app to add some.";
+                    color: Palette.text-dim;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.tiles.length > 0: TileGrid {
+                    x: (parent.width - root.grid-width) / 2;
+                    width: root.grid-width;
+                    height: parent.height;
+                    tiles: root.tiles;
+                    cell: root.tile;
+                    gap: root.gap;
+                    columns: root.cols;
+                    compact: true;
+                    dim: !root.running;
+                    play(id) => { root.play(id); }
+                }
+            }
+            if root.show-status: Text {
+                height: 22px;
+                text: root.enabled ? root.status : "Soundboard is off. Use the power button to turn it on.";
+                color: root.enabled ? Palette.warn : Palette.text-dim;
+                font-size: 10px;
+                overflow: elide;
+                vertical-alignment: bottom;
             }
         }
     }

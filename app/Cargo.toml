@@ -55,6 +55,7 @@ url = "2.5.9"
 tungstenite = { version = "0.30.0", features = ["native-tls"] }
 rfd = { version = "0.18.0", default-features = false }
 winreg = "0.52"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 
 [build-dependencies]
 slint-build = "1.19"

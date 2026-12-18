@@ -5,7 +5,10 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+    MonitorFromWindow,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -14,7 +17,8 @@ use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, 
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, IsIconic, LoadImageW, SW_RESTORE, PostMessageW, SendMessageW, SetForegroundWindow, ShowWindow, HTBOTTOMRIGHT,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadImageW, SetWindowLongPtrW, GWL_EXSTYLE, SW_HIDE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, PostMessageW, SendMessageW, SetForegroundWindow, ShowWindow, HTBOTTOMRIGHT,
     HTCAPTION, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, SW_SHOWNORMAL, WM_NCLBUTTONDOWN, WM_SETICON,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -120,6 +124,64 @@ pub fn bring_to_front(window: &slint::Window) {
 pub fn open_shell(target: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Whether a point (physical pixels) is on any connected monitor.
+pub fn on_screen(x: i32, y: i32) -> bool {
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+/// Work area of the main monitor (physical pixels).
+pub fn primary_work_area() -> RECT {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        info.rcWork
+    }
+}
+
+/// Whether the mouse pointer is over the window (or within `margin` pixels of it).
+pub fn cursor_over(window: &slint::Window, margin: i32) -> bool {
+    let Some(h) = hwnd(window) else { return false };
+    unsafe {
+        let mut rect = RECT::default();
+        let mut pt = POINT::default();
+        if GetWindowRect(h, &mut rect).is_err() || GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        pt.x >= rect.left - margin && pt.x < rect.right + margin && pt.y >= rect.top - margin && pt.y < rect.bottom + margin
+    }
+}
+
+/// Work area of the monitor showing most of the window (physical pixels).
+pub fn work_area_of(window: &slint::Window) -> RECT {
+    let Some(h) = hwnd(window) else { return primary_work_area() };
+    unsafe {
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        info.rcWork
+    }
+}
+
+/// Makes a window float like a tool palette: clicking it never takes the
+/// keyboard away from the game or call app in front, and it has no taskbar
+/// button. Cheap when the styles are already set, so it can run every tick
+/// (winit rewrites the extended styles when, for example, always-on-top changes).
+pub fn keep_floating_tool(window: &slint::Window) {
+    let Some(h) = hwnd(window) else { return };
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let want = (style | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize) & !(WS_EX_APPWINDOW.0 as isize);
+        if style == want {
+            return;
+        }
+        // The taskbar only notices the change while the window is hidden.
+        let _ = ShowWindow(h, SW_HIDE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
     }
 }
 

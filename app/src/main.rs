@@ -64,6 +64,45 @@ struct App {
     /// Result of a running mic effect install or removal.
     effect_rx: RefCell<Option<Receiver<Result<(), String>>>>,
     effect_note: RefCell<String>,
+    /// The floating desktop soundboard.
+    widget: SoundboardWidget,
+    main_tiles: Rc<VecModel<SoundItem>>,
+    widget_tiles: Rc<VecModel<SoundItem>>,
+    /// Page ids behind the page names shown.
+    page_ids: RefCell<Vec<String>>,
+    /// Tile open in the editor.
+    selected: Cell<Option<u64>>,
+    /// The widget is shrunk to its button: which corner the button sits in
+    /// (right, bottom), so it opens back over the same spot.
+    widget_shrunk: Cell<Option<(bool, bool)>>,
+    /// When the mouse left the widget.
+    widget_left_at: Cell<Option<std::time::Instant>>,
+}
+
+/// Colour for a tile without a picture, the same for the same name.
+fn tile_tint(name: &str) -> slint::Color {
+    const TINTS: [(u8, u8, u8); 10] = [
+        (59, 130, 246), (16, 185, 129), (239, 68, 68), (245, 158, 11), (139, 92, 246),
+        (236, 72, 153), (20, 184, 166), (249, 115, 22), (99, 102, 241), (132, 204, 22),
+    ];
+    let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    let (r, g, b) = TINTS[hash as usize % TINTS.len()];
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
+/// Updates a tile model in place, so tiles that did not change keep their
+/// hover and press state.
+fn fill_tiles(model: &VecModel<SoundItem>, items: Vec<SoundItem>) {
+    use slint::Model;
+    if model.row_count() != items.len() {
+        model.set_vec(items);
+        return;
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&item) {
+            model.set_row_data(i, item);
+        }
+    }
 }
 
 fn to_model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -496,28 +535,107 @@ impl App {
         g.set_sounds_gain(board.s.sounds_gain);
         g.set_capturing_id(board.capturing.map_or(-1, |id| id as i32));
         g.set_capture_error(self.capture_error.borrow().clone().into());
-        let conflicts = &board.key_conflicts;
-        g.set_sounds(to_model(
-            board
-                .s
-                .sounds
-                .iter()
-                .map(|s| {
-                    let mut problem = board.problem(s.id);
-                    if problem.is_empty() && conflicts.contains(&s.id) {
-                        problem = format!("{} is used by another app. Pick another key.", s.key);
-                    }
-                    SoundItem {
-                        id: s.id as i32,
-                        name: s.name.clone().into(),
-                        key: s.key.clone().into(),
-                        volume: s.volume,
-                        playing: board.playing.contains(&s.id),
-                        problem: problem.into(),
-                    }
-                })
-                .collect(),
-        ));
+        let pages = board.pages();
+        g.set_pages(names(pages.iter().map(|(_, label)| label.clone()).collect()));
+        let main_page = board.s.page.clone();
+        g.set_page_index(board.page_index(&main_page) as i32);
+        let folder_page = board.s.folders.iter().find(|f| **f == main_page).cloned().unwrap_or_default();
+        g.set_page_folder(folder_page.into());
+        g.set_total_sounds(board.s.sounds.len() as i32);
+        let main_items = Self::tile_items(&mut board, &main_page);
+        fill_tiles(&self.main_tiles, main_items);
+
+        if self.selected.get().is_some_and(|id| board.sound(id).is_none()) {
+            self.selected.set(None);
+        }
+        match self.selected.get().and_then(|id| board.sound(id).cloned()) {
+            Some(sound) => {
+                let item = Self::tile_item(&mut board, &sound);
+                g.set_selected(item);
+                g.set_selected_id(sound.id as i32);
+                g.set_selected_path(sound.path.clone().into());
+                g.set_selected_custom_image(!sound.image.is_empty());
+            }
+            None => g.set_selected_id(-1),
+        }
+
+        let w = &self.widget;
+        let widget = board.s.widget.clone();
+        g.set_widget_visible(widget.visible);
+        w.set_pages(names(pages.iter().map(|(_, label)| label.clone()).collect()));
+        w.set_page_index(board.page_index(&widget.page) as i32);
+        let widget_items = Self::tile_items(&mut board, &widget.page);
+        fill_tiles(&self.widget_tiles, widget_items);
+        w.set_columns(widget.columns as i32);
+        w.set_tile(widget.tile as f32);
+        w.set_pinned(widget.pinned);
+        w.set_auto_hide(widget.auto_hide);
+        w.set_any_playing(!board.playing.is_empty());
+        w.set_enabled(board.s.enabled);
+        w.set_running(audio_core::soundboard::is_running());
+        w.set_status(board.status.clone().into());
+        *self.page_ids.borrow_mut() = pages.into_iter().map(|(id, _)| id).collect();
+        drop(board);
+        drop(b);
+        self.sync_widget_window();
+    }
+
+    fn tile_item(board: &mut soundboard::Soundboard, s: &soundboard::Sound) -> SoundItem {
+        let mut problem = board.problem(s.id);
+        if problem.is_empty() && board.key_conflicts.contains(&s.id) {
+            problem = format!("{} is used by another app. Pick another key.", s.key);
+        }
+        let image = board.image(s.tile_image());
+        SoundItem {
+            id: s.id as i32,
+            name: s.name.clone().into(),
+            key: s.key.clone().into(),
+            volume: s.volume,
+            looping: s.looping,
+            playing: board.playing.contains(&s.id),
+            loading: board.is_loading(s.id),
+            problem: problem.into(),
+            has_image: image.is_some(),
+            image: image.unwrap_or_default(),
+            tint: tile_tint(&s.name),
+            group: if s.folder.is_empty() { SharedString::new() } else { soundboard::folder_label(&s.folder).into() },
+        }
+    }
+
+    fn tile_items(board: &mut soundboard::Soundboard, page: &str) -> Vec<SoundItem> {
+        let sounds: Vec<soundboard::Sound> = board.page_sounds(page).into_iter().cloned().collect();
+        sounds.iter().map(|s| Self::tile_item(board, s)).collect()
+    }
+
+    /// Shows, places or hides the desktop widget to match the settings.
+    fn sync_widget_window(&self) {
+        let (want, placed, x, y) = {
+            let board = self.board.borrow();
+            let w = &board.s.widget;
+            (w.visible, w.placed, w.x, w.y)
+        };
+        let window = self.widget.window();
+        if want == window.is_visible() {
+            return;
+        }
+        if !want {
+            self.widget.hide().ok();
+            // Open in full next time it is shown.
+            self.widget_shrunk.set(None);
+            self.widget_left_at.set(None);
+            self.widget.set_collapsed(false);
+            return;
+        }
+        self.widget.show().ok();
+        if placed && platform::on_screen(x + 40, y + 20) {
+            window.set_position(PhysicalPosition::new(x, y));
+        } else {
+            let work = platform::primary_work_area();
+            let width = window.size().width as i32;
+            let margin = (16.0 * window.scale_factor()) as i32;
+            window.set_position(PhysicalPosition::new(work.right - width - margin, work.top + margin));
+        }
+        platform::keep_floating_tool(window);
     }
 
     /// Registers the sound shortcuts with Windows when they change.
@@ -588,6 +706,70 @@ impl App {
         if self.board.borrow().dirty {
             self.sync_soundboard();
         }
+        let window = self.widget.window();
+        if window.is_visible() {
+            platform::keep_floating_tool(window);
+            self.auto_hide_widget();
+            let (x, y) = self.widget_open_position();
+            self.board.borrow_mut().set_widget_position(x, y);
+            self.widget.set_running(audio_core::soundboard::is_running());
+        }
+    }
+
+    /// Size the widget has when open, in physical pixels.
+    fn widget_open_size(&self) -> (i32, i32) {
+        let scale = self.widget.window().scale_factor();
+        let w = &self.widget;
+        ((w.get_full_width() * scale).round() as i32, (w.get_full_height() * scale).round() as i32)
+    }
+
+    /// Where the open widget's top-left corner is (or would be, while shrunk).
+    fn widget_open_position(&self) -> (i32, i32) {
+        let window = self.widget.window();
+        let p = window.position();
+        let Some((right, bottom)) = self.widget_shrunk.get() else { return (p.x, p.y) };
+        let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
+        let (w, h) = self.widget_open_size();
+        (if right { p.x + handle - w } else { p.x }, if bottom { p.y + handle - h } else { p.y })
+    }
+
+    /// Shrinks the widget to its button a moment after the mouse leaves, and
+    /// opens it again as soon as the mouse is back over the button.
+    fn auto_hide_widget(&self) {
+        let auto = self.board.borrow().s.widget.auto_hide && !self.widget.get_tuning();
+        let window = self.widget.window();
+        let over = platform::cursor_over(window, 2);
+        let now = std::time::Instant::now();
+        if over {
+            self.widget_left_at.set(None);
+        } else if self.widget_left_at.get().is_none() {
+            self.widget_left_at.set(Some(now));
+        }
+        let shrunk = self.widget_shrunk.get().is_some();
+        let away_long = self.widget_left_at.get().is_some_and(|t| now.duration_since(t) > Duration::from_millis(1200));
+        if shrunk && (over || !auto) {
+            let (x, y) = self.widget_open_position();
+            let (w, h) = self.widget_open_size();
+            self.widget_shrunk.set(None);
+            self.widget.set_collapsed(false);
+            window.set_position(PhysicalPosition::new(x, y));
+            window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        } else if !shrunk && auto && away_long {
+            // Shrink into the corner nearest the screen edge, so the widget
+            // opens back over the same place and never off screen.
+            let p = window.position();
+            let (w, h) = self.widget_open_size();
+            let work = platform::work_area_of(window);
+            let right = p.x + w / 2 > (work.left + work.right) / 2;
+            let bottom = p.y + h / 2 > (work.top + work.bottom) / 2;
+            let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
+            self.widget_shrunk.set(Some((right, bottom)));
+            self.widget.set_collapsed(true);
+            let x = if right { p.x + w - handle } else { p.x };
+            let y = if bottom { p.y + h - handle } else { p.y };
+            window.set_position(PhysicalPosition::new(x, y));
+            window.set_size(slint::PhysicalSize::new(handle as u32, handle as u32));
+        }
     }
 
     fn quit(&self) {
@@ -596,6 +778,7 @@ impl App {
         self.backend.borrow_mut().shutdown();
         self.tray.borrow_mut().take();
         self.update_win.hide().ok();
+        self.widget.hide().ok();
         self.mini.hide().ok();
         self.main.hide().ok();
         let _ = slint::quit_event_loop();
@@ -764,15 +947,56 @@ fn wire_callbacks(app: &Rc<App>) {
     on_board!(on_stop_all, |a| a.board.borrow_mut().stop_all());
     on_board!(on_install_effect, |a| a.change_effect("install"));
     on_board!(on_remove_effect, |a| a.change_effect("remove"));
-    on_board!(on_play, |a, id: i32| {
-        let id = id as u64;
-        if a.board.borrow().playing.contains(&id) {
-            audio_core::soundboard::stop_clip(id);
-        } else {
-            a.board.borrow_mut().play(id);
+    on_board!(on_play, |a, id: i32| a.board.borrow_mut().toggle(id as u64));
+    on_board!(on_remove, |a, id: i32| {
+        a.selected.set(None);
+        a.board.borrow_mut().remove(id as u64)
+    });
+    on_board!(on_edit, |a, id: i32| {
+        a.selected.set(Some(id as u64));
+        a.board.borrow_mut().dirty = true
+    });
+    on_board!(on_close_editor, |a| {
+        a.selected.set(None);
+        a.board.borrow_mut().cancel_capture()
+    });
+    on_board!(on_rename, |a, id: i32, name: SharedString| a.board.borrow_mut().rename(id as u64, &name));
+    on_board!(on_pick_image, |a, id: i32| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Pick a picture for this tile")
+            .add_filter("Pictures", &soundboard::IMAGE_EXTENSIONS)
+            .set_parent(&a.main.window().window_handle())
+            .pick_file();
+        if picked.is_some() {
+            a.board.borrow_mut().set_image(id as u64, picked);
         }
     });
-    on_board!(on_remove, |a, id: i32| a.board.borrow_mut().remove(id as u64));
+    on_board!(on_loop_toggled, |a, id: i32, on: bool| a.board.borrow_mut().set_looping(id as u64, on));
+    on_board!(on_clear_image, |a, id: i32| a.board.borrow_mut().set_image(id as u64, None));
+    on_board!(on_page_selected, |a, i: i32| {
+        let page = a.page_ids.borrow().get(i as usize).cloned().unwrap_or_default();
+        a.board.borrow_mut().set_page(page)
+    });
+    on_board!(on_import_folder, |a| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import a folder of sounds")
+            .set_parent(&a.main.window().window_handle())
+            .pick_folder();
+        if let Some(folder) = picked {
+            a.board.borrow_mut().import_folder(folder);
+        }
+    });
+    on_board!(on_open_folder, |a| {
+        let folder = a.board.borrow().s.page.clone();
+        if !folder.is_empty() {
+            platform::open_shell(&folder);
+        }
+    });
+    on_board!(on_remove_folder, |a| {
+        let folder = a.board.borrow().s.page.clone();
+        a.board.borrow_mut().remove_folder(&folder)
+    });
+    on_board!(on_widget_toggled, |a, on: bool| a.board.borrow_mut().set_widget_visible(on));
     on_board!(on_volume_moved, |a, id: i32, v: f32| a.board.borrow_mut().set_volume(id as u64, v));
     on_board!(on_set_key, |a, id: i32| {
         a.capture_error.borrow_mut().clear();
@@ -794,13 +1018,58 @@ fn wire_callbacks(app: &Rc<App>) {
     on_board!(on_add_sounds, |a| {
         let picked = rfd::FileDialog::new()
             .set_title("Add sounds to the soundboard")
-            .add_filter("Audio files", &["wav", "mp3", "ogg", "flac", "m4a", "aac"])
+            .add_filter("Audio files", &soundboard::AUDIO_EXTENSIONS)
             .set_parent(&a.main.window().window_handle())
             .pick_files();
         if let Some(files) = picked {
-            a.board.borrow_mut().add_files(files);
+            let failed = a.board.borrow_mut().add_files(files);
+            if !failed.is_empty() {
+                notify::show(
+                    "Some sounds were not copied",
+                    &format!(
+                        "{} could not be copied into the app's Sounds folder, so those tiles play the original file.",
+                        failed.join(", ")
+                    ),
+                    "copy-failed",
+                    None,
+                );
+            }
         }
     });
+
+    // ----- Desktop widget ---------------------------------------------------------
+    let widget = &app.widget;
+    macro_rules! on_widget {
+        ($setter:ident, |$app:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
+            let weak = weak.clone();
+            widget.$setter(move |$($arg: $ty),*| {
+                if let Some($app) = weak.upgrade() {
+                    $body;
+                    $app.sync_soundboard();
+                }
+            });
+        }};
+    }
+    on_widget!(on_play, |a, id: i32| a.board.borrow_mut().toggle(id as u64));
+    on_widget!(on_stop_all, |a| a.board.borrow_mut().stop_all());
+    on_widget!(on_toggled, |a, on: bool| a.board.borrow_mut().set_enabled(on));
+    on_widget!(on_page_step, |a, step: i32| {
+        let ids = a.page_ids.borrow().clone();
+        let mut board = a.board.borrow_mut();
+        let current = board.page_index(&board.s.widget.page.clone()) as i32;
+        let next = (current + step).rem_euclid(ids.len().max(1) as i32) as usize;
+        board.set_widget_page(ids.get(next).cloned().unwrap_or_default())
+    });
+    on_widget!(on_columns_step, |a, step: i32| a.board.borrow_mut().change_widget_columns(step));
+    on_widget!(on_tile_step, |a, step: i32| a.board.borrow_mut().change_widget_tile(step));
+    on_widget!(on_auto_hide_toggled, |a, on: bool| a.board.borrow_mut().set_widget_auto_hide(on));
+    on_widget!(on_pin_toggled, |a, on: bool| a.board.borrow_mut().set_widget_pinned(on));
+    on_widget!(on_open_main, |a| {
+        a.main.set_active_tab(3);
+        a.show_main()
+    });
+    on_widget!(on_close_widget, |a| a.board.borrow_mut().set_widget_visible(false));
+    on_widget!(on_start_drag, |a| platform::start_drag(&a.widget));
 
     {
         let weak = weak.clone();
@@ -852,6 +1121,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let main = MainWindow::new()?;
     let mini = MiniWindow::new()?;
     let update_win = UpdateWindow::new()?;
+    let widget = SoundboardWidget::new()?;
+    let main_tiles = Rc::new(VecModel::<SoundItem>::default());
+    let widget_tiles = Rc::new(VecModel::<SoundItem>::default());
+    main.global::<Soundboard>().set_sounds(ModelRc::from(main_tiles.clone()));
+    widget.set_tiles(ModelRc::from(widget_tiles.clone()));
     let app_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
@@ -885,6 +1159,13 @@ fn main() -> Result<(), slint::PlatformError> {
         last_sound_key: Cell::new((0, std::time::Instant::now())),
         effect_rx: RefCell::new(None),
         effect_note: RefCell::new(String::new()),
+        widget,
+        main_tiles,
+        widget_tiles,
+        page_ids: RefCell::default(),
+        selected: Cell::new(None),
+        widget_shrunk: Cell::new(None),
+        widget_left_at: Cell::new(None),
     });
     app.board.borrow_mut().effect_installed = mic_effect::is_installed();
     app.refresh_effect_note(None);
@@ -936,6 +1217,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     tray::Action::TogglePopup => a.toggle_mini(),
                     tray::Action::OpenMain => a.show_main(),
                     tray::Action::ToggleBoost => with_backend(&a, |b| b.toggle_engine()),
+                    tray::Action::ToggleWidget => {
+                        let on = !a.board.borrow().s.widget.visible;
+                        a.board.borrow_mut().set_widget_visible(on);
+                        a.sync_soundboard();
+                    }
                     tray::Action::Quit => a.quit(),
                 }
             }

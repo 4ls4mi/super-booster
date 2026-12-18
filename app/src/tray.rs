@@ -7,6 +7,7 @@ pub enum Action {
     TogglePopup,
     OpenMain,
     ToggleBoost,
+    ToggleWidget,
     Quit,
 }
 
@@ -15,6 +16,7 @@ pub struct Tray {
     open_popup: MenuItem,
     open_main: MenuItem,
     toggle: MenuItem,
+    widget: MenuItem,
     quit: MenuItem,
     shown_state: std::cell::Cell<Option<(bool, bool, i64)>>,
 }
@@ -68,8 +70,9 @@ impl Tray {
         let open_popup = MenuItem::new("Open Volume Slider", true, None);
         let open_main = MenuItem::new("Open Super Booster", true, None);
         let toggle = MenuItem::new("Start Boost", true, None);
+        let widget = MenuItem::new("Soundboard Widget", true, None);
         let quit = MenuItem::new("Quit Completely", true, None);
-        menu.append_items(&[&open_popup, &open_main, &toggle, &PredefinedMenuItem::separator(), &quit])
+        menu.append_items(&[&open_popup, &open_main, &toggle, &widget, &PredefinedMenuItem::separator(), &quit])
             .ok()?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -78,7 +81,7 @@ impl Tray {
             .with_icon(speaker_icon(false))
             .build()
             .ok()?;
-        Some(Self { icon, open_popup, open_main, toggle, quit, shown_state: Default::default() })
+        Some(Self { icon, open_popup, open_main, toggle, widget, quit, shown_state: Default::default() })
     }
 
     pub fn update(&self, active: bool, starting: bool, volume: f64) {
@@ -111,6 +114,8 @@ impl Tray {
                 out.push(Action::OpenMain);
             } else if id == self.toggle.id() {
                 out.push(Action::ToggleBoost);
+            } else if id == self.widget.id() {
+                out.push(Action::ToggleWidget);
             } else if id == self.quit.id() {
                 out.push(Action::Quit);
             }

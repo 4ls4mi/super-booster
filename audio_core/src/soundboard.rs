@@ -170,12 +170,87 @@ fn resample(left: Vec<f32>, right: Vec<f32>, from: u32) -> Result<(Vec<f32>, Vec
 
 // ----- Shared state ---------------------------------------------------------
 
+/// Longest crossfade where a looping sound joins its own start.
+const LOOP_FADE_MAX: usize = (RATE as usize / 4) * 2; // 250 ms, in samples
+/// Fade-out when a sound is stopped, so it never ends with a click.
+const STOP_FADE: usize = (RATE as usize / 25) * 2; // 40 ms, in samples
+/// Below this level the start and end of a looping sound count as silence.
+const SILENCE: f32 = 0.0015;
+
 struct Voice {
     key: u64,
     clip: Arc<Clip>,
     /// Position in samples (not frames) within the clip.
     pos: usize,
     gain: f32,
+    looping: bool,
+    /// Part of the clip that repeats (silence at either end left out), in samples.
+    loop_start: usize,
+    loop_end: usize,
+    /// Samples over which the end of the loop fades out while its start fades in.
+    fade: usize,
+    /// Samples left of the stop fade (0: not stopping).
+    stopping: usize,
+    done: bool,
+}
+
+impl Voice {
+    fn new(key: u64, clip: Arc<Clip>, gain: f32, looping: bool) -> Self {
+        let mut voice = Self {
+            key, clip, pos: 0, gain, looping: false, loop_start: 0, loop_end: 0, fade: 0, stopping: 0, done: false,
+        };
+        voice.set_looping(looping);
+        if looping {
+            voice.pos = voice.loop_start;
+        }
+        voice
+    }
+
+    fn set_looping(&mut self, on: bool) {
+        self.looping = on;
+        if !on {
+            return;
+        }
+        let samples = &self.clip.samples;
+        let frames = samples.len() / 2;
+        let loud = |f: &usize| samples[f * 2].abs().max(samples[f * 2 + 1].abs()) > SILENCE;
+        let first = (0..frames).find(loud).unwrap_or(0);
+        let last = (0..frames).rev().find(loud).map_or(frames, |f| f + 1);
+        let (start, end) = if last > first + 8 { (first * 2, last * 2) } else { (0, frames * 2) };
+        // A quarter of the loop at most, and whole frames so left and right stay apart.
+        let fade = (LOOP_FADE_MAX.min((end - start) / 4) / 2) * 2;
+        (self.loop_start, self.loop_end, self.fade) = (start, end, fade);
+        if self.pos >= end {
+            self.pos = start;
+        }
+    }
+
+    fn next_sample(&mut self) -> Option<f32> {
+        let samples = &self.clip.samples;
+        if !self.looping {
+            let s = *samples.get(self.pos)?;
+            self.pos += 1;
+            return Some(s);
+        }
+        if self.loop_end <= self.loop_start {
+            return None;
+        }
+        let fade_from = self.loop_end - self.fade;
+        let s = if self.fade > 0 && self.pos >= fade_from {
+            // Equal-power crossfade: the end fades out while the start fades in.
+            let i = self.pos - fade_from;
+            let t = (i / 2) as f32 / (self.fade / 2) as f32 * std::f32::consts::FRAC_PI_2;
+            samples[self.pos] * t.cos() + samples[self.loop_start + i] * t.sin()
+        } else {
+            samples[self.pos]
+        };
+        self.pos += 1;
+        if self.pos >= self.loop_end {
+            // The start was already heard during the crossfade.
+            self.pos = self.loop_start + self.fade;
+        }
+        Some(s)
+    }
 }
 
 struct Shared {
@@ -275,28 +350,48 @@ pub fn status() -> String {
 }
 
 /// Plays a clip. Triggering a sound that is already playing restarts it.
-pub fn play(key: u64, clip: Arc<Clip>, gain: f32) {
+/// A looping clip repeats until stopped, crossfading its end into its start
+/// so the repeat cannot be heard.
+pub fn play(key: u64, clip: Arc<Clip>, gain: f32, looping: bool) {
     if let Ok(mut voices) = shared().voices.lock() {
         voices.retain(|v| v.key != key);
-        voices.push(Voice { key, clip, pos: 0, gain });
+        voices.push(Voice::new(key, clip, gain, looping));
     }
 }
 
+/// Turns looping on or off for a clip that is playing (off: it plays to its end).
+pub fn set_looping(key: u64, looping: bool) {
+    if let Ok(mut voices) = shared().voices.lock() {
+        for voice in voices.iter_mut().filter(|v| v.key == key) {
+            voice.set_looping(looping);
+        }
+    }
+}
+
+/// Stops a clip with a short fade-out.
 pub fn stop_clip(key: u64) {
     if let Ok(mut voices) = shared().voices.lock() {
-        voices.retain(|v| v.key != key);
+        for voice in voices.iter_mut().filter(|v| v.key == key && v.stopping == 0) {
+            voice.stopping = STOP_FADE;
+        }
     }
 }
 
 pub fn stop_all() {
     if let Ok(mut voices) = shared().voices.lock() {
-        voices.clear();
+        for voice in voices.iter_mut().filter(|v| v.stopping == 0) {
+            voice.stopping = STOP_FADE;
+        }
     }
 }
 
-/// Keys of the clips playing now.
+/// Keys of the clips playing now (not those fading out after a stop).
 pub fn playing() -> Vec<u64> {
-    shared().voices.lock().map(|v| v.iter().map(|v| v.key).collect()).unwrap_or_default()
+    shared()
+        .voices
+        .lock()
+        .map(|v| v.iter().filter(|v| v.stopping == 0).map(|v| v.key).collect())
+        .unwrap_or_default()
 }
 
 pub fn set_mic_gain(gain: f32) {
@@ -506,15 +601,25 @@ fn mix_clips(out: &mut [f32], gain: f32) {
     out.fill(0.0);
     let Ok(mut voices) = shared().voices.lock() else { return };
     for voice in voices.iter_mut() {
-        let available = voice.clip.samples.len() - voice.pos;
-        let take = available.min(out.len());
         let level = voice.gain * gain;
-        for (o, s) in out[..take].iter_mut().zip(&voice.clip.samples[voice.pos..voice.pos + take]) {
-            *o += s * level;
+        for o in out.iter_mut() {
+            let Some(s) = voice.next_sample() else {
+                voice.done = true;
+                break;
+            };
+            let mut s = s * level;
+            if voice.stopping > 0 {
+                s *= voice.stopping as f32 / STOP_FADE as f32;
+                voice.stopping -= 1;
+                if voice.stopping == 0 {
+                    voice.done = true;
+                    break;
+                }
+            }
+            *o += s;
         }
-        voice.pos += take;
     }
-    voices.retain(|v| v.pos < v.clip.samples.len());
+    voices.retain(|v| !v.done);
 }
 
 fn run(mic: Option<String>, output: String, monitor: Option<String>) {
@@ -708,5 +813,30 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!((clip.seconds() - 0.5).abs() < 0.01, "{}", clip.seconds());
         assert!(!clip.truncated);
+    }
+
+    #[test]
+    fn loops_join_without_a_jump() {
+        // A rising ramp with silence around it: the loop skips the silence and
+        // crossfades the end into the start, so no sample jumps by much.
+        let frames = 48_000;
+        let mut samples = vec![0.0f32; 1000 * 2];
+        for f in 0..frames {
+            let v = 0.2 + 0.6 * (f as f32 / frames as f32);
+            samples.extend([v, v]);
+        }
+        samples.extend(vec![0.0f32; 1000 * 2]);
+        let clip = Arc::new(Clip { samples, truncated: false });
+        let mut voice = Voice::new(1, clip, 1.0, true);
+        assert_eq!(voice.loop_start, 2000);
+        assert_eq!(voice.fade, LOOP_FADE_MAX);
+        let mut last = voice.next_sample().unwrap();
+        let mut biggest = 0.0f32;
+        for _ in 0..frames * 2 * 3 {
+            let s = voice.next_sample().unwrap();
+            biggest = biggest.max((s - last).abs());
+            last = s;
+        }
+        assert!(biggest < 0.01, "largest step {biggest}");
     }
 }
