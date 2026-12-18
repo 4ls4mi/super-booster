@@ -1,0 +1,1163 @@
+// Super Booster user interface (Slint, GPU-rendered).
+import { ComboBox, CheckBox, ScrollView, Slider } from "std-widgets.slint";
+
+export struct SessionItem {
+    pid: int,
+    name: string,
+    volume: float,
+    muted: bool,
+    peak: float,
+}
+
+export global Palette {
+    out property <color> text: #f8fafc;
+    out property <color> text-soft: #cbd5e1;
+    out property <color> text-dim: #94a3b8;
+    out property <color> accent: #38bdf8;
+    out property <color> accent-strong: #1d4ed8;
+    out property <color> good: #34d399;
+    out property <color> warn: #fbbf24;
+    out property <color> hot: #fb923c;
+    out property <color> card: #0f172a66;
+    out property <color> card-border: #ffffff26;
+    out property <color> control: #ffffff14;
+    out property <color> control-hover: #ffffff24;
+}
+
+component Card inherits Rectangle {
+    background: Palette.card;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: Palette.card-border;
+}
+
+component Label inherits Text {
+    color: Palette.text;
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+component ChromeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <length> pad: 12px;
+    callback clicked;
+    min-height: 34px;
+    min-width: label.preferred-width + 2 * pad;
+    border-radius: 9px;
+    background: checked ? #ffffff38 : touch.has-hover ? Palette.control-hover : transparent;
+    animate background { duration: 120ms; }
+    label := Label {
+        text: root.text;
+        font-size: 14px;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback clicked;
+    min-height: 32px;
+    min-width: label.preferred-width + 20px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: checked ? Palette.accent : #ffffff30;
+    background: checked ? #38bdf840 : touch.pressed ? #ffffff30 : touch.has-hover ? Palette.control-hover : Palette.control;
+    opacity: enabled ? 1 : 0.45;
+    animate background, border-color { duration: 120ms; }
+    label := Label {
+        text: root.text;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    callback toggled(bool);
+    min-height: 34px;
+    HorizontalLayout {
+        spacing: 14px;
+        alignment: start;
+        track := Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 50px;
+            height: 26px;
+            border-radius: 13px;
+            background: root.checked ? Palette.accent : #ffffff2a;
+            animate background { duration: 150ms; }
+            knob := Rectangle {
+                width: 20px;
+                height: 20px;
+                y: 3px;
+                x: root.checked ? parent.width - self.width - 3px : 3px;
+                border-radius: 10px;
+                background: white;
+                animate x { duration: 150ms; easing: ease-out; }
+            }
+        }
+        Label {
+            text: root.text;
+            font-size: 14px;
+        }
+    }
+    TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// Horizontal slider drawn on the GPU with a glowing knob.
+component GainSlider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in-out property <float> value;
+    in property <color> accent: Palette.accent;
+    callback moved(float);
+    callback released(float);
+    min-height: 30px;
+    property <float> ratio: (value - minimum) / max(0.0001, maximum - minimum);
+    track := Rectangle {
+        x: 14px;
+        width: parent.width - 28px;
+        height: 7px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 4px;
+        background: #ffffff22;
+        Rectangle {
+            x: 0;
+            height: parent.height;
+            width: parent.width * clamp(root.ratio, 0, 1);
+            border-radius: 4px;
+            background: @linear-gradient(90deg, root.accent.darker(20%) 0%, root.accent 100%);
+        }
+    }
+    knob := Rectangle {
+        width: 26px;
+        height: 26px;
+        border-radius: 13px;
+        x: track.x + track.width * clamp(root.ratio, 0, 1) - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        background: white;
+        border-width: 6px;
+        border-color: root.accent;
+        drop-shadow-blur: touch.has-hover || touch.pressed ? 12px : 6px;
+        drop-shadow-color: root.accent.with-alpha(0.7);
+    }
+    touch := TouchArea {
+        function set-from(px: length) {
+            root.value = clamp(root.minimum + (px - track.x) / track.width * (root.maximum - root.minimum), root.minimum, root.maximum);
+            root.moved(root.value);
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.set-from(self.mouse-x);
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                root.released(root.value);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                self.set-from(self.mouse-x);
+            }
+        }
+        scroll-event(event) => {
+            root.value = clamp(root.value + (event.delta-y > 0 ? 1 : -1) * (root.maximum - root.minimum) / 100, root.minimum, root.maximum);
+            root.moved(root.value);
+            root.released(root.value);
+            accept
+        }
+    }
+}
+
+// Gauge ring around the boost value.
+component Dial inherits Rectangle {
+    in property <float> ratio;
+    in property <color> accent;
+    property <angle> start: 155deg;
+    property <angle> sweep: max(2deg, 230deg * clamp(ratio, 0, 1));
+    property <float> r: 42;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: #ffffff1f;
+        stroke-width: 12px;
+        MoveTo {
+            x: 50 + root.r * cos(root.start);
+            y: 50 + root.r * sin(root.start);
+        }
+        ArcTo {
+            x: 50 + root.r * cos(root.start + 230deg);
+            y: 50 + root.r * sin(root.start + 230deg);
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: true;
+            sweep: true;
+        }
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: @linear-gradient(90deg, #22d3ee 0%, root.accent 60%, #f472b6 100%);
+        stroke-width: 12px;
+        MoveTo {
+            x: 50 + root.r * cos(root.start);
+            y: 50 + root.r * sin(root.start);
+        }
+        ArcTo {
+            x: 50 + root.r * cos(root.start + root.sweep);
+            y: 50 + root.r * sin(root.start + root.sweep);
+            radius-x: root.r;
+            radius-y: root.r;
+            large-arc: root.sweep > 180deg;
+            sweep: true;
+        }
+    }
+}
+
+component PeakBar inherits Rectangle {
+    in property <float> peak;
+    height: 6px;
+    border-radius: 3px;
+    background: #ffffff1f;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.peak, 0, 1);
+        border-radius: 3px;
+        background: root.peak > 0.9 ? Palette.hot : @linear-gradient(90deg, #22d3ee 0%, #34d399 100%);
+        animate width { duration: 60ms; }
+    }
+}
+
+component BoostPage inherits Rectangle {
+    in property <float> volume;
+    in property <string> decibel-text;
+    in property <bool> engine-active;
+    in property <bool> engine-starting;
+    in property <bool> direct-mode;
+    in property <string> setup-issue;
+    in property <bool> super-boost;
+    in property <bool> limiter-enabled;
+    in property <float> bass-boost;
+    in property <float> out-l;
+    in property <float> out-r;
+    in property <float> in-peak;
+    in property <float> limiter-reduction;
+    in property <[float]> spectrum;
+    callback volume-moved(float);
+    callback apply-boost(float);
+    callback toggle-engine();
+    callback super-boost-toggled(bool);
+    callback limiter-toggled(bool);
+    callback bass-moved(float);
+
+    HorizontalLayout {
+        spacing: 16px;
+        // Left: level dial and power button.
+        Card {
+            min-width: 300px;
+            horizontal-stretch: 0.55;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    dial := Dial {
+                        width: min(parent.width, parent.height / 0.8, 300px);
+                        height: self.width;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height * 0.88) / 2;
+                        ratio: root.volume / 500;
+                        accent: root.volume > 300 ? #f472b6 : Palette.accent;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Label {
+                            text: round(root.volume) + "%";
+                            font-size: 54px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                        }
+                        Label {
+                            text: root.decibel-text;
+                            color: Palette.accent;
+                            font-size: 17px;
+                            horizontal-alignment: center;
+                        }
+                        Label {
+                            text: root.volume > 300 ? "SUPER OVERDRIVE" : root.volume > 100 ? "BOOST" : root.volume < 100 ? "ATTENUATION" : "UNITY LEVEL";
+                            color: Palette.text-dim;
+                            font-size: 11px;
+                            letter-spacing: 1.5px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+                power := Rectangle {
+                    height: 56px;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: #ffffff40;
+                    background: root.engine-active ? (ptouch.has-hover ? #10b981 : #059669)
+                        : root.engine-starting ? #b45309
+                        : (ptouch.pressed ? #1e40af : ptouch.has-hover ? #2563eb : Palette.accent-strong);
+                    drop-shadow-blur: 18px;
+                    drop-shadow-color: root.engine-active ? #10b98166 : #2563eb55;
+                    animate background { duration: 150ms; }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        Rectangle {
+                            width: 11px;
+                            height: 11px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 6px;
+                            background: root.engine-active ? #a7f3d0 : #bfdbfe;
+                        }
+                        Label {
+                            text: root.engine-active ? "BOOST ON — PAUSE" : root.engine-starting ? "CONNECTING — CANCEL" : root.setup-issue != "" ? "SET UP BOOST" : "START BOOST";
+                            font-size: 16px;
+                            font-weight: 800;
+                            letter-spacing: 1px;
+                        }
+                    }
+                    ptouch := TouchArea {
+                        clicked => { root.toggle-engine(); }
+                    }
+                }
+            }
+        }
+
+        // Right column.
+        VerticalLayout {
+            spacing: 16px;
+            horizontal-stretch: 1;
+            Card {
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        Label {
+                            text: "Amplification Gain";
+                            font-size: 18px;
+                        }
+                        Label {
+                            text: "Hotkeys: Ctrl+Alt+↑/↓/B";
+                            color: Palette.text-soft;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    GainSlider {
+                        minimum: root.direct-mode ? 100 : 0;
+                        maximum: 500;
+                        value: root.volume;
+                        moved(v) => { root.volume-moved(v); }
+                        released(v) => { root.apply-boost(v); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for preset in [100, 150, 200, 300, 400, 500]: PillButton {
+                            horizontal-stretch: 1;
+                            text: preset + "%";
+                            checked: round(root.volume) == preset;
+                            enabled: !root.direct-mode || preset >= 100;
+                            clicked => { root.apply-boost(preset); }
+                        }
+                    }
+                }
+            }
+            Card {
+                HorizontalLayout {
+                    padding: 20px;
+                    spacing: 20px;
+                    VerticalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        Toggle {
+                            text: "SuperBoost Clarity";
+                            checked: root.super-boost;
+                            toggled(v) => { root.super-boost-toggled(v); }
+                        }
+                        Toggle {
+                            text: "Anti-Clip Soft Limiter";
+                            checked: root.limiter-enabled;
+                            toggled(v) => { root.limiter-toggled(v); }
+                        }
+                    }
+                    Rectangle {
+                        width: 1px;
+                        background: #ffffff26;
+                    }
+                    VerticalLayout {
+                        width: 170px;
+                        alignment: center;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            Label {
+                                text: "Bass Depth";
+                                font-size: 14px;
+                            }
+                            Label {
+                                text: round(root.bass-boost * 100) + "%";
+                                color: Palette.accent;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        GainSlider {
+                            minimum: 0;
+                            maximum: 1;
+                            value: root.bass-boost;
+                            moved(v) => { root.bass-moved(v); }
+                        }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        Label {
+                            text: "LIVE SPECTRUM & OUTPUT PEAK";
+                            color: Palette.text-dim;
+                            font-size: 12px;
+                            letter-spacing: 1px;
+                        }
+                        Label {
+                            property <bool> limiting: root.limiter-reduction > 0.03;
+                            text: limiting ? "LIMITER ENGAGED" : max(root.out-l, root.out-r) > 0.002 ? "SIGNAL" : "STANDBY";
+                            color: limiting ? Palette.hot : Palette.good;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    spectrum-area := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 60px;
+                        property <length> gap: 4px;
+                        property <length> bar-width: (self.width - (root.spectrum.length - 1) * gap) / max(1, root.spectrum.length);
+                        for band[i] in root.spectrum: Rectangle {
+                            x: i * (spectrum-area.bar-width + spectrum-area.gap);
+                            width: spectrum-area.bar-width;
+                            height: max(3px, spectrum-area.height * clamp(band, 0, 1));
+                            y: spectrum-area.height - self.height;
+                            border-radius: 2px;
+                            background: @linear-gradient(0deg, #2dd4bf 0%, #38bdf8 55%, #f472b6 100%);
+                            opacity: 0.85;
+                            animate height { duration: 50ms; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Label {
+                            text: "L";
+                            color: Palette.text-dim;
+                            font-size: 11px;
+                        }
+                        PeakBar {
+                            y: (parent.height - self.height) / 2;
+                            peak: root.out-l;
+                        }
+                        Label {
+                            text: "R";
+                            color: Palette.text-dim;
+                            font-size: 11px;
+                        }
+                        PeakBar {
+                            y: (parent.height - self.height) / 2;
+                            peak: root.out-r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MixerPage inherits Card {
+    in property <[SessionItem]> sessions;
+    callback refresh();
+    callback set-volume(int, float);
+    callback set-mute(int, bool);
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            VerticalLayout {
+                Label {
+                    text: "Active Windows Audio Sessions";
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Label {
+                    text: "Balance individual apps directly through Windows WASAPI";
+                    color: Palette.text-dim;
+                    font-size: 12px;
+                }
+            }
+            Rectangle { }
+            PillButton {
+                text: "Refresh";
+                clicked => { root.refresh(); }
+            }
+        }
+        if root.sessions.length == 0: Label {
+            vertical-stretch: 1;
+            text: "No active audio apps detected right now.\nPlay audio in a browser, game, or media player to see it here.";
+            color: Palette.text-dim;
+            horizontal-alignment: center;
+        }
+        if root.sessions.length > 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+                for session in root.sessions: Rectangle {
+                    height: 58px;
+                    border-radius: 10px;
+                    background: #ffffff10;
+                    border-width: 1px;
+                    border-color: #ffffff1c;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 14px;
+                        VerticalLayout {
+                            width: 190px;
+                            alignment: center;
+                            spacing: 5px;
+                            Label {
+                                text: session.name;
+                                overflow: elide;
+                                font-weight: 600;
+                            }
+                            PeakBar {
+                                width: 140px;
+                                peak: session.peak;
+                            }
+                        }
+                        GainSlider {
+                            minimum: 0;
+                            maximum: 1;
+                            value: session.volume;
+                            accent: session.muted ? #64748b : Palette.accent;
+                            moved(v) => { root.set-volume(session.pid, v); }
+                        }
+                        Label {
+                            width: 44px;
+                            text: round(session.volume * 100) + "%";
+                            color: Palette.text-soft;
+                            horizontal-alignment: right;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            PillButton {
+                                width: 78px;
+                                text: session.muted ? "Unmute" : "Mute";
+                                checked: session.muted;
+                                clicked => { root.set-mute(session.pid, !session.muted); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component FieldLabel inherits Label {
+    width: 150px;
+    color: Palette.text-soft;
+}
+
+component SettingsPage inherits Card {
+    in property <bool> direct-mode;
+    in property <string> setup-issue;
+    in property <[string]> playback-names;
+    in property <int> playback-index;
+    in property <[string]> source-names;
+    in property <int> source-index;
+    in property <[string]> input-names;
+    in property <int> input-index;
+    in property <string> windows-output-text;
+    in property <string> source-help;
+    in property <float> master-volume;
+    in property <bool> autostart;
+    in property <bool> hotkeys-enabled;
+    in property <bool> show-tray-msg;
+    in property <bool> engine-active;
+    in property <bool> engine-starting;
+    callback set-direct-mode(bool);
+    callback playback-selected(int);
+    callback source-selected(int);
+    callback input-selected(int);
+    callback refresh-devices();
+    callback master-moved(float);
+    callback autostart-toggled(bool);
+    callback hotkeys-toggled(bool);
+    callback tray-msg-toggled(bool);
+    callback open-volume-mixer();
+    callback toggle-engine();
+    callback open-mini();
+    callback quit();
+
+    ScrollView {
+        VerticalLayout {
+            padding: 22px;
+            spacing: 14px;
+            alignment: start;
+            Label {
+                text: "Audio Engine & Device Setup";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            if root.setup-issue != "": Label {
+                text: root.setup-issue;
+                color: Palette.warn;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                PillButton {
+                    text: "System Audio Boost";
+                    checked: root.direct-mode;
+                    clicked => { root.set-direct-mode(true); }
+                }
+                PillButton {
+                    text: "Device Routing (Input → Output)";
+                    checked: !root.direct-mode;
+                    clicked => { root.set-direct-mode(false); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Playback Speakers:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.playback-names;
+                    current-index: root.playback-index;
+                    selected => { root.playback-selected(self.current-index); }
+                }
+                PillButton {
+                    text: "Refresh";
+                    clicked => { root.refresh-devices(); }
+                }
+            }
+            if root.windows-output-text != "": Label {
+                text: root.windows-output-text;
+                color: Palette.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.direct-mode: HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Silent Audio Source:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.source-names;
+                    current-index: root.source-index;
+                    selected => { root.source-selected(self.current-index); }
+                }
+            }
+            if root.direct-mode: Label {
+                text: root.source-help;
+                color: Palette.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if root.direct-mode: HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                PillButton {
+                    text: "Open Windows Volume Mixer";
+                    clicked => { root.open-volume-mixer(); }
+                }
+                PillButton {
+                    text: root.engine-active ? "Pause Boost" : root.engine-starting ? "Cancel Boost" : "Start Boost";
+                    enabled: root.setup-issue == "" || root.engine-active || root.engine-starting;
+                    clicked => { root.toggle-engine(); }
+                }
+            }
+            if !root.direct-mode: HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Capture Input:"; }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.input-names;
+                    current-index: root.input-index;
+                    selected => { root.input-selected(self.current-index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                FieldLabel { text: "Windows Master:"; }
+                GainSlider {
+                    horizontal-stretch: 1;
+                    minimum: 0;
+                    maximum: 100;
+                    value: root.master-volume;
+                    moved(v) => { root.master-moved(v); }
+                }
+                Label {
+                    width: 46px;
+                    text: round(root.master-volume) + "%";
+                    color: Palette.accent;
+                    horizontal-alignment: right;
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: #ffffff20;
+            }
+            Label {
+                text: "Windows Integration";
+                font-size: 16px;
+                font-weight: 700;
+            }
+            CheckBox {
+                text: "Start automatically with Windows (minimized to tray)";
+                checked: root.autostart;
+                toggled => { root.autostart-toggled(self.checked); }
+            }
+            CheckBox {
+                text: "Enable global hotkeys (Ctrl+Alt+Up, Ctrl+Alt+Down, Ctrl+Alt+B)";
+                checked: root.hotkeys-enabled;
+                toggled => { root.hotkeys-toggled(self.checked); }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                PillButton {
+                    text: "Open Mini Tray Slider";
+                    clicked => { root.open-mini(); }
+                }
+                PillButton {
+                    text: "Quit Completely";
+                    clicked => { root.quit(); }
+                }
+            }
+        }
+    }
+}
+
+component CaptionButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> danger;
+    callback clicked;
+    width: 40px;
+    height: 34px;
+    border-radius: 9px;
+    background: touch.has-hover ? (danger ? #e11d48cc : Palette.control-hover) : Palette.control;
+    Label {
+        text: root.glyph;
+        font-family: "Segoe Fluent Icons";
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Super Booster";
+    no-frame: true;
+    background: transparent;
+    min-width: 860px;
+    min-height: 560px;
+    preferred-width: 1020px;
+    preferred-height: 750px;
+    default-font-family: "Segoe UI Variable Text";
+
+    in property <string> material: "acrylic";
+    in property <bool> tint-only: false;
+    in property <bool> maximized-state;
+    in-out property <int> active-tab: 0;
+
+    in property <float> volume: 100;
+    in property <string> decibel-text: "+0.0 dB";
+    in property <bool> engine-active;
+    in property <bool> engine-starting;
+    in property <bool> direct-mode: true;
+    in property <string> status-message: "Ready";
+    in property <string> setup-issue;
+    in property <bool> super-boost;
+    in property <bool> limiter-enabled: true;
+    in property <float> bass-boost;
+    in property <float> out-l;
+    in property <float> out-r;
+    in property <float> in-peak;
+    in property <float> limiter-reduction;
+    in property <[float]> spectrum: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    in property <[SessionItem]> sessions;
+
+    in property <[string]> playback-names;
+    in property <int> playback-index;
+    in property <[string]> source-names;
+    in property <int> source-index;
+    in property <[string]> input-names;
+    in property <int> input-index;
+    in property <string> windows-output-text;
+    in property <string> source-help;
+    in property <float> master-volume: 100;
+    in property <bool> autostart;
+    in property <bool> hotkeys-enabled: true;
+    in property <bool> show-tray-msg: true;
+
+    callback open-main-request();
+    callback start-drag();
+    callback start-resize();
+    callback minimize();
+    callback toggle-maximize();
+    callback hide-to-tray();
+    callback cycle-material();
+
+    callback volume-moved(float);
+    callback apply-boost(float);
+    callback toggle-engine();
+    callback super-boost-toggled(bool);
+    callback limiter-toggled(bool);
+    callback bass-moved(float);
+
+    callback refresh-sessions();
+    callback set-session-volume(int, float);
+    callback set-session-mute(int, bool);
+
+    callback set-direct-mode(bool);
+    callback playback-selected(int);
+    callback source-selected(int);
+    callback input-selected(int);
+    callback refresh-devices();
+    callback master-moved(float);
+    callback autostart-toggled(bool);
+    callback hotkeys-toggled(bool);
+    callback tray-msg-toggled(bool);
+    callback open-volume-mixer();
+    callback open-mini();
+    callback quit();
+
+    // Tint over the system backdrop (Acrylic / Mica is drawn by the Windows compositor).
+    Rectangle {
+        border-radius: root.maximized-state ? 0 : 12px;
+        background: root.tint-only
+            ? @linear-gradient(160deg, #0b1220f2 0%, #0f1b2ef2 100%)
+            : @linear-gradient(160deg, #0b122088 0%, #0f1b2e66 100%);
+        border-width: root.maximized-state ? 0 : 1px;
+        border-color: #ffffff33;
+    }
+
+    VerticalLayout {
+        padding: 18px;
+        padding-top: 14px;
+        spacing: 14px;
+
+        // Title bar (drag area).
+        title-bar := Rectangle {
+            height: 48px;
+            TouchArea {
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.start-drag();
+                    }
+                }
+                double-clicked => { root.toggle-maximize(); }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 10px;
+                    background: root.engine-active ? #05966955 : #ffffff14;
+                    border-width: 1px;
+                    border-color: #ffffff30;
+                    Label {
+                        text: root.engine-active ? "\u{E767}" : "\u{E74F}";
+                        font-family: "Segoe Fluent Icons";
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Label {
+                        text: "SUPER BOOSTER";
+                        font-size: 19px;
+                        font-weight: 800;
+                        letter-spacing: 1.5px;
+                    }
+                    Label {
+                        text: root.direct-mode ? "SYSTEM AUDIO BOOST" : "DEVICE ROUTING MODE";
+                        color: Palette.accent;
+                        font-size: 11px;
+                        letter-spacing: 1.2px;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    height: 44px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    background: #ffffff10;
+                    border-width: 1px;
+                    border-color: #ffffff2a;
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        ChromeButton {
+                            text: "Boost";
+                            checked: root.active-tab == 0;
+                            clicked => { root.active-tab = 0; }
+                        }
+                        ChromeButton {
+                            text: "App Mixer";
+                            checked: root.active-tab == 1;
+                            clicked => {
+                                root.active-tab = 1;
+                                root.refresh-sessions();
+                            }
+                        }
+                        ChromeButton {
+                            text: "Settings";
+                            checked: root.active-tab == 2;
+                            clicked => { root.active-tab = 2; }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 44px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    background: #ffffff10;
+                    border-width: 1px;
+                    border-color: #ffffff2a;
+                    HorizontalLayout {
+                        padding: 4px;
+                        ChromeButton {
+                            text: "Look: " + root.material;
+                            clicked => { root.cycle-material(); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: center;
+                    CaptionButton {
+                        glyph: "\u{E921}";
+                        clicked => { root.minimize(); }
+                    }
+                    CaptionButton {
+                        glyph: root.maximized-state ? "\u{E923}" : "\u{E922}";
+                        clicked => { root.toggle-maximize(); }
+                    }
+                    CaptionButton {
+                        glyph: "\u{E8BB}";
+                        danger: true;
+                        clicked => { root.hide-to-tray(); }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            if root.active-tab == 0: BoostPage {
+                volume: root.volume;
+                decibel-text: root.decibel-text;
+                engine-active: root.engine-active;
+                engine-starting: root.engine-starting;
+                direct-mode: root.direct-mode;
+                setup-issue: root.setup-issue;
+                super-boost: root.super-boost;
+                limiter-enabled: root.limiter-enabled;
+                bass-boost: root.bass-boost;
+                out-l: root.out-l;
+                out-r: root.out-r;
+                in-peak: root.in-peak;
+                limiter-reduction: root.limiter-reduction;
+                spectrum: root.spectrum;
+                volume-moved(v) => { root.volume-moved(v); }
+                apply-boost(v) => { root.apply-boost(v); }
+                toggle-engine => {
+                    if (root.setup-issue != "" && !root.engine-active && !root.engine-starting) {
+                        root.active-tab = 2;
+                    }
+                    root.toggle-engine();
+                }
+                super-boost-toggled(v) => { root.super-boost-toggled(v); }
+                limiter-toggled(v) => { root.limiter-toggled(v); }
+                bass-moved(v) => { root.bass-moved(v); }
+            }
+            if root.active-tab == 1: MixerPage {
+                sessions: root.sessions;
+                refresh => { root.refresh-sessions(); }
+                set-volume(pid, v) => { root.set-session-volume(pid, v); }
+                set-mute(pid, m) => { root.set-session-mute(pid, m); }
+            }
+            if root.active-tab == 2: SettingsPage {
+                direct-mode: root.direct-mode;
+                setup-issue: root.setup-issue;
+                playback-names: root.playback-names;
+                playback-index: root.playback-index;
+                source-names: root.source-names;
+                source-index: root.source-index;
+                input-names: root.input-names;
+                input-index: root.input-index;
+                windows-output-text: root.windows-output-text;
+                source-help: root.source-help;
+                master-volume: root.master-volume;
+                autostart: root.autostart;
+                hotkeys-enabled: root.hotkeys-enabled;
+                show-tray-msg: root.show-tray-msg;
+                engine-active: root.engine-active;
+                engine-starting: root.engine-starting;
+                set-direct-mode(v) => { root.set-direct-mode(v); }
+                playback-selected(i) => { root.playback-selected(i); }
+                source-selected(i) => { root.source-selected(i); }
+                input-selected(i) => { root.input-selected(i); }
+                refresh-devices => { root.refresh-devices(); }
+                master-moved(v) => { root.master-moved(v); }
+                autostart-toggled(v) => { root.autostart-toggled(v); }
+                hotkeys-toggled(v) => { root.hotkeys-toggled(v); }
+                tray-msg-toggled(v) => { root.tray-msg-toggled(v); }
+                open-volume-mixer => { root.open-volume-mixer(); }
+                toggle-engine => { root.toggle-engine(); }
+                open-mini => { root.open-mini(); }
+                quit => { root.quit(); }
+            }
+        }
+
+        // Status bar.
+        HorizontalLayout {
+            height: 22px;
+            spacing: 10px;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 5px;
+                background: root.engine-active ? Palette.good : root.engine-starting ? Palette.warn : #94a3b8;
+            }
+            Label {
+                horizontal-stretch: 1;
+                text: root.status-message;
+                color: Palette.text-soft;
+                overflow: elide;
+            }
+            grip := Rectangle {
+                width: 22px;
+                Label {
+                    text: "\u{E7C3}";
+                    font-family: "Segoe Fluent Icons";
+                    color: gtouch.has-hover ? Palette.accent : Palette.text-dim;
+                    horizontal-alignment: center;
+                }
+                gtouch := TouchArea {
+                    mouse-cursor: nwse-resize;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.start-resize();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Small slider window opened from the tray icon.
+export component MiniWindow inherits Window {
+    title: "Super Booster";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: 320px;
+    height: 170px;
+    default-font-family: "Segoe UI Variable Text";
+
+    in property <float> volume: 100;
+    in property <bool> engine-active;
+    in property <bool> engine-starting;
+    in property <bool> direct-mode: true;
+    in property <float> out-l;
+    in property <float> out-r;
+    callback volume-moved(float);
+    callback apply-boost(float);
+    callback toggle-engine();
+    callback open-main();
+    callback close-popup();
+
+    Rectangle {
+        border-radius: 14px;
+        background: #0b1220d0;
+        border-width: 1px;
+        border-color: #ffffff33;
+    }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            Label {
+                text: "Super Booster";
+                font-weight: 700;
+            }
+            Label {
+                text: round(root.volume) + "%";
+                color: Palette.accent;
+                font-size: 18px;
+                font-weight: 800;
+                horizontal-alignment: right;
+            }
+        }
+        GainSlider {
+            minimum: root.direct-mode ? 100 : 0;
+            maximum: 500;
+            value: root.volume;
+            moved(v) => { root.volume-moved(v); }
+            released(v) => { root.apply-boost(v); }
+        }
+        PeakBar {
+            peak: max(root.out-l, root.out-r);
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            PillButton {
+                horizontal-stretch: 1;
+                text: root.engine-active ? "Pause Boost" : root.engine-starting ? "Cancel" : "Start Boost";
+                checked: root.engine-active;
+                clicked => { root.toggle-engine(); }
+            }
+            PillButton {
+                text: "Open";
+                clicked => { root.open-main(); }
+            }
+            PillButton {
+                text: "✕";
+                clicked => { root.close-popup(); }
+            }
+        }
+    }
+}

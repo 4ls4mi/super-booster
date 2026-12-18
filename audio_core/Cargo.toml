@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "audio_core"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 windows-core = "0.58"

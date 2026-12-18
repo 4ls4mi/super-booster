@@ -215,6 +215,102 @@ pub extern "C" fn sb_set_master_volume(device_id: *const c_char, val: f32) -> bo
     wasapi::set_master_volume(&cstr_to_string(device_id), val)
 }
 
+/// Safe Rust API for the native Rust app; the `sb_*` C functions remain for the Qt build.
+pub mod api {
+    use super::*;
+
+    pub const SPECTRUM_COUNT: usize = SPECTRUM_BANDS;
+
+    pub fn init() {
+        let _ = runtime();
+    }
+
+    pub fn stop() {
+        sb_stop();
+    }
+
+    pub fn start_engine(direct_mode: bool, in_id: &str, out_id: &str) -> bool {
+        let input = CString::new(in_id).unwrap_or_default();
+        let output = CString::new(out_id).unwrap_or_default();
+        sb_start_engine(direct_mode, input.as_ptr(), output.as_ptr())
+    }
+
+    pub fn is_running() -> bool {
+        sb_is_running()
+    }
+
+    pub fn is_starting() -> bool {
+        sb_is_starting()
+    }
+
+    pub fn set_gain_percent(percent: f32) {
+        sb_set_gain_percent(percent);
+    }
+
+    pub fn set_super_boost(enabled: bool) {
+        sb_set_super_boost(enabled);
+    }
+
+    pub fn set_limiter(enabled: bool) {
+        sb_set_limiter(enabled);
+    }
+
+    pub fn set_bass_boost(amount: f32) {
+        sb_set_bass_boost(amount);
+    }
+
+    /// (in_l, in_r, out_l, out_r, limiter_reduction)
+    pub fn meters() -> (f32, f32, f32, f32, f32) {
+        runtime().state.read_meters()
+    }
+
+    pub fn spectrum(out: &mut [f32]) -> usize {
+        let count = out.len().min(SPECTRUM_BANDS);
+        runtime().state.read_spectrum(&mut out[..count]);
+        count
+    }
+
+    pub fn status_message() -> String {
+        runtime()
+            .status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Ready".to_string())
+    }
+
+    pub fn list_devices_json() -> String {
+        wasapi::list_devices_json()
+    }
+
+    pub fn output_is_silenced(device_id: &str) -> bool {
+        wasapi::output_is_silenced(device_id)
+    }
+
+    pub fn output_peak(device_id: &str) -> f32 {
+        wasapi::output_peak(device_id)
+    }
+
+    pub fn list_sessions_json() -> String {
+        wasapi::list_sessions_json()
+    }
+
+    pub fn set_session_volume(pid: u32, volume: f32) -> bool {
+        wasapi::set_session_volume(pid, volume)
+    }
+
+    pub fn set_session_mute(pid: u32, mute: bool) -> bool {
+        wasapi::set_session_mute(pid, mute)
+    }
+
+    pub fn master_volume(device_id: &str) -> f32 {
+        wasapi::get_master_volume(device_id)
+    }
+
+    pub fn set_master_volume(device_id: &str, value: f32) -> bool {
+        wasapi::set_master_volume(device_id, value)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn sb_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
