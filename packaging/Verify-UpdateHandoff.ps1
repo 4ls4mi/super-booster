@@ -52,6 +52,32 @@ $oldProcess = $null
 $handoff = $null
 $previousQtBackend = $env:QT_QUICK_BACKEND
 
+# The windows a process shows on screen with a title. The Rust UI library keeps a tiny,
+# untitled message window that Windows reports as visible, so a process's
+# MainWindowHandle is not a reliable sign that the app is on screen.
+Add-Type -Namespace SuperBoosterVerify -Name Windows -MemberDefinition @"
+public delegate bool EnumProc(System.IntPtr window, System.IntPtr data);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, System.IntPtr data);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr window, out uint processId);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr window);
+[DllImport("user32.dll")] public static extern int GetWindowTextLength(System.IntPtr window);
+"@
+
+function Get-VisibleTitledWindows([int] $ProcessId) {
+    $windows = [System.Collections.Generic.List[IntPtr]]::new()
+    $callback = [SuperBoosterVerify.Windows+EnumProc] {
+        param($window, $data)
+        $owner = [uint32] 0
+        [void] [SuperBoosterVerify.Windows]::GetWindowThreadProcessId($window, [ref] $owner)
+        if ($owner -eq $ProcessId -and [SuperBoosterVerify.Windows]::IsWindowVisible($window) -and
+            [SuperBoosterVerify.Windows]::GetWindowTextLength($window) -gt 0) {
+            $windows.Add($window)
+        }
+        $true
+    }
+    [void] [SuperBoosterVerify.Windows]::EnumWindows($callback, [IntPtr]::Zero)
+    , $windows
+}
 function Wait-ForCondition([scriptblock] $Check, [int] $Seconds, [string] $Failure) {
     $time = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -199,7 +225,7 @@ try {
         if (-not $newProcess) { return $false }
         try {
             $child = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($newProcess.Id)"
-            $child.CommandLine -match '(?<!\S)--minimized(?!\S)' -and $newProcess.MainWindowHandle -eq [IntPtr]::Zero
+            $child.CommandLine -match '(?<!\S)--minimized(?!\S)' -and (Get-VisibleTitledWindows $newProcess.Id).Count -eq 0
         } finally { $newProcess.Dispose() }
     } 15 'The background helper did not relaunch the installed application hidden.'
     'Passed pinned baseline upgrade, deferred and verified silent handoff, hidden relaunch, and preserved shortcut and settings.'
