@@ -638,6 +638,8 @@ export global Soundboard {
     in property <string> selected-path;
     in property <bool> selected-custom-image;
     in property <bool> widget-visible;
+    // Files are being dragged over the window.
+    in property <bool> drop-hover;
     callback install-effect();
     callback remove-effect();
     callback toggled(bool);
@@ -745,7 +747,8 @@ component SoundTile inherits Rectangle {
         wrap: word-wrap;
         overflow: elide;
         horizontal-alignment: center;
-        vertical-alignment: bottom;
+        // Long names start at the top so the end is cut ("…"), not the beginning.
+        vertical-alignment: self.preferred-height > self.height ? TextVerticalAlignment.top : TextVerticalAlignment.bottom;
     }
     if sound.key != "" && root.width >= 56px: Rectangle {
         x: 4px;
@@ -895,6 +898,41 @@ component PageChip inherits Rectangle {
     }
     touch := TouchArea {
         clicked => { root.clicked(); }
+    }
+}
+
+// Shown while files are dragged over a soundboard.
+component DropHint inherits Rectangle {
+    in property <bool> compact;
+    border-radius: 14px;
+    background: #0b1220e0;
+    border-width: 2px;
+    border-color: Palette.accent;
+    VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding: 12px;
+        Text {
+            text: "\u{E896}";
+            font-family: "Segoe Fluent Icons";
+            font-size: root.compact ? 20px : 34px;
+            color: Palette.accent;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: "Drop to add";
+            color: Palette.text;
+            font-size: root.compact ? 12px : 16px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        if !root.compact: Text {
+            text: "Sound files become tiles. Folders become pages that stay in step with the folder.";
+            color: Palette.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
     }
 }
 
@@ -1235,6 +1273,7 @@ component SoundboardPage inherits Card {
                 }
             }
         }
+        if Soundboard.drop-hover: DropHint { }
     }
 }
 
@@ -2080,6 +2119,7 @@ export component SoundboardWidget inherits Window {
     in property <bool> collapsed;
     in property <bool> auto-hide: true;
     in property <bool> any-playing;
+    in property <bool> drop-hover;
     in-out property <bool> tuning;
     callback play(int);
     callback stop-all();
@@ -2105,7 +2145,7 @@ export component SoundboardWidget inherits Window {
     property <length> grid-height: min(root.rows, root.max-rows) * (root.tile + root.gap) - root.gap;
     property <bool> show-pager: root.pages.length > 1;
     property <bool> show-status: !root.running;
-    out property <length> full-width: max(root.grid-width + 2 * root.pad, root.tuning ? 250px : 200px);
+    out property <length> full-width: max(root.grid-width + 2 * root.pad, root.tuning ? 250px : 250px);
     out property <length> full-height: 2 * root.pad + 26px + (root.tuning ? 64px : 0) + (root.show-pager ? 30px : 0) + 6px + root.grid-height + (root.show-status ? 22px : 0);
     width: root.collapsed ? root.handle : root.full-width;
     height: root.collapsed ? root.handle : root.full-height;
@@ -2177,7 +2217,37 @@ export component SoundboardWidget inherits Window {
                     tint: root.tuning ? Palette.accent : Palette.text;
                     clicked => { root.tuning = !root.tuning; }
                 }
-                IconButton { y: 2px; size: 22px; glyph: "\u{E8A7}"; clicked => { root.open-main(); } }
+                // Opens the Super Booster window.
+                Rectangle {
+                    y: 2px;
+                    height: 22px;
+                    width: open-label.preferred-width + 30px;
+                    border-radius: 6px;
+                    background: open-touch.pressed ? #38bdf860 : open-touch.has-hover ? #38bdf840 : #38bdf826;
+                    border-width: 1px;
+                    border-color: #38bdf870;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        Text {
+                            text: "\u{E8A7}";
+                            font-family: "Segoe Fluent Icons";
+                            font-size: 10px;
+                            color: Palette.text;
+                            vertical-alignment: center;
+                        }
+                        open-label := Text {
+                            text: "Open app";
+                            color: Palette.text;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    open-touch := TouchArea {
+                        clicked => { root.open-main(); }
+                    }
+                }
                 IconButton { y: 2px; size: 22px; glyph: "\u{E8BB}"; clicked => { root.close-widget(); } }
             }
             if root.tuning: VerticalLayout {
@@ -2270,5 +2340,6 @@ export component SoundboardWidget inherits Window {
                 vertical-alignment: bottom;
             }
         }
+        if root.drop-hover: DropHint { compact: true; }
     }
 }

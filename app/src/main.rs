@@ -77,6 +77,8 @@ struct App {
     widget_shrunk: Cell<Option<(bool, bool)>>,
     /// When the mouse left the widget.
     widget_left_at: Cell<Option<std::time::Instant>>,
+    /// Files and folders dropped on a window, added on the next tick.
+    dropped: RefCell<Vec<std::path::PathBuf>>,
 }
 
 /// Colour for a tile without a picture, the same for the same name.
@@ -681,7 +683,52 @@ impl App {
         self.board.borrow_mut().play(sound);
     }
 
+    /// Adds what was dragged onto the app or the widget: sound files become
+    /// tiles (copied into the app's Sounds folder), folders become pages.
+    fn add_dropped(&self) {
+        let dropped = std::mem::take(&mut *self.dropped.borrow_mut());
+        if dropped.is_empty() {
+            return;
+        }
+        let (folders, files): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| p.is_dir());
+        let (sounds, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| soundboard::is_audio_file(p));
+        let mut board = self.board.borrow_mut();
+        let mut failed = Vec::new();
+        if !sounds.is_empty() {
+            failed = board.add_files(sounds);
+            board.set_page(soundboard::PAGE_ALL.into());
+        }
+        for folder in folders {
+            board.import_folder(folder);
+        }
+        drop(board);
+        if !others.is_empty() {
+            notify::show(
+                "Not a sound",
+                "Only sound files (WAV, MP3, OGG, FLAC, M4A, AAC) and folders can be added to the soundboard.",
+                "drop-skipped",
+                None,
+            );
+        }
+        if !failed.is_empty() {
+            notify::show(
+                "Some sounds were not copied",
+                &format!("{} could not be copied into the app's Sounds folder, so those tiles play the original file.", failed.join(", ")),
+                "copy-failed",
+                None,
+            );
+        }
+        self.set_drop_hover(false);
+        self.sync_soundboard();
+    }
+
+    fn set_drop_hover(&self, on: bool) {
+        self.main.global::<Soundboard>().set_drop_hover(on);
+        self.widget.set_drop_hover(on);
+    }
+
     fn tick_soundboard(&self, visible: bool) {
+        self.add_dropped();
         let finished = self.effect_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = finished {
             self.effect_rx.borrow_mut().take();
@@ -1099,6 +1146,28 @@ fn wire_callbacks(app: &Rc<App>) {
     on_mini!(on_close_popup, |a| { a.mini.hide().ok(); });
 }
 
+/// Collects files and folders dragged onto a window (the main window also
+/// switches to the Soundboard tab while something is dragged over it).
+fn watch_file_drops(app: &Rc<App>, window: &slint::Window, is_main: bool) {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    let weak = Rc::downgrade(app);
+    window.on_winit_window_event(move |_, event| {
+        let Some(a) = weak.upgrade() else { return EventResult::Propagate };
+        match event {
+            WindowEvent::HoveredFile(_) => {
+                if is_main {
+                    a.main.set_active_tab(3);
+                }
+                a.set_drop_hover(true);
+            }
+            WindowEvent::HoveredFileCancelled => a.set_drop_hover(false),
+            WindowEvent::DroppedFile(path) => a.dropped.borrow_mut().push(path.clone()),
+            _ => return EventResult::Propagate,
+        }
+        EventResult::PreventDefault
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // The administrator copy that sets up or removes the mic effect.
     let args: Vec<String> = std::env::args().collect();
@@ -1166,10 +1235,13 @@ fn main() -> Result<(), slint::PlatformError> {
         selected: Cell::new(None),
         widget_shrunk: Cell::new(None),
         widget_left_at: Cell::new(None),
+        dropped: RefCell::new(Vec::new()),
     });
     app.board.borrow_mut().effect_installed = mic_effect::is_installed();
     app.refresh_effect_note(None);
     wire_callbacks(&app);
+    watch_file_drops(&app, app.main.window(), true);
+    watch_file_drops(&app, app.widget.window(), false);
     {
         let weak = Rc::downgrade(&app);
         app.main.on_open_main_request(move || {
@@ -1217,6 +1289,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     tray::Action::TogglePopup => a.toggle_mini(),
                     tray::Action::OpenMain => a.show_main(),
                     tray::Action::ToggleBoost => with_backend(&a, |b| b.toggle_engine()),
+                    tray::Action::ShowMenu => {
+                        if let Some(t) = a.tray.borrow().as_ref() {
+                            t.show_menu();
+                        }
+                    }
                     tray::Action::ToggleWidget => {
                         let on = !a.board.borrow().s.widget.visible;
                         a.board.borrow_mut().set_widget_visible(on);

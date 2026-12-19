@@ -1,6 +1,9 @@
 //! Notification-area icon and menu.
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub enum Action {
@@ -8,7 +11,16 @@ pub enum Action {
     OpenMain,
     ToggleBoost,
     ToggleWidget,
+    /// Show the tray menu (call [`Tray::show_menu`]).
+    ShowMenu,
     Quit,
+}
+
+/// Mouse buttons on the tray icon, told apart without the crate's enum.
+#[derive(Clone, Copy, PartialEq)]
+enum Button {
+    Left,
+    Right,
 }
 
 pub struct Tray {
@@ -18,6 +30,10 @@ pub struct Tray {
     toggle: MenuItem,
     widget: MenuItem,
     quit: MenuItem,
+    /// A single click waiting to see whether a second click follows.
+    pending: Cell<Option<(Button, Instant)>>,
+    /// The button-up that Windows sends right after a double click.
+    swallow_up: Cell<Option<Button>>,
     shown_state: std::cell::Cell<Option<(bool, bool, i64)>>,
 }
 
@@ -77,11 +93,22 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
+            // Right-click is also used for a double click, so the menu opens from code.
+            .with_menu_on_right_click(false)
             .with_tooltip("Super Booster — Paused")
             .with_icon(speaker_icon(false))
             .build()
             .ok()?;
-        Some(Self { icon, open_popup, open_main, toggle, widget, quit, shown_state: Default::default() })
+        Some(Self {
+            icon,
+            open_popup,
+            open_main,
+            toggle,
+            widget,
+            quit,
+            pending: Cell::new(None),
+            swallow_up: Cell::new(None),
+            shown_state: Default::default() })
     }
 
     pub fn update(&self, active: bool, starting: bool, volume: f64) {
@@ -120,11 +147,67 @@ impl Tray {
                 out.push(Action::Quit);
             }
         }
+        // Left click: volume slider. Double left click: the app.
+        // Right click: the menu. Double right click: volume slider.
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                out.push(Action::TogglePopup);
+            let button = |b: MouseButton| match b {
+                MouseButton::Left => Some(Button::Left),
+                MouseButton::Right => Some(Button::Right),
+                _ => None,
+            };
+            // Windows does not always report double clicks on tray icons, so two
+            // clicks of the same button within the double-click time count as one too.
+            let double = |b: Button| match b {
+                Button::Left => Action::OpenMain,
+                Button::Right => Action::TogglePopup,
+            };
+            match event {
+                TrayIconEvent::Click { button: b, button_state: MouseButtonState::Up, .. } => {
+                    let Some(b) = button(b) else { continue };
+                    if self.swallow_up.get() == Some(b) {
+                        // The release that ends a double click already handled.
+                        self.swallow_up.set(None);
+                    } else if self.pending.get().is_some_and(|(p, at)| p == b && at.elapsed() < double_click_time()) {
+                        self.pending.set(None);
+                        out.push(double(b));
+                    } else {
+                        self.pending.set(Some((b, Instant::now())));
+                    }
+                }
+                TrayIconEvent::DoubleClick { button: b, .. } => {
+                    let Some(b) = button(b) else { continue };
+                    // Only when the second release has not counted it already.
+                    if self.pending.get().is_some_and(|(p, _)| p == b) {
+                        self.pending.set(None);
+                        self.swallow_up.set(Some(b));
+                        out.push(double(b));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((b, at)) = self.pending.get() {
+            if at.elapsed() >= double_click_time() {
+                self.pending.set(None);
+                out.push(match b {
+                    Button::Left => Action::TogglePopup,
+                    Button::Right => Action::ShowMenu,
+                });
             }
         }
         out
     }
+}
+
+impl Tray {
+    /// Opens the tray menu at the icon. Returns once the menu closes.
+    pub fn show_menu(&self) {
+        self.icon.show_menu();
+    }
+}
+
+/// How long Windows waits for a second click to count as a double click.
+fn double_click_time() -> Duration {
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    Duration::from_millis(u64::from(ms.clamp(200, 900)))
 }

@@ -15,7 +15,7 @@ path = "src/helper/main.rs"
 
 [dependencies]
 audio_core = { path = "../audio_core" }
-slint = { version = "1.19", features = ["raw-window-handle-06"] }
+slint = { version = "~1.19", features = ["raw-window-handle-06", "unstable-winit-030"] }
 raw-window-handle = "0.6"
 tray-icon = "0.28"
 global-hotkey = "0.11"
