@@ -2132,6 +2132,8 @@ export component SoundboardWidget inherits Window {
     callback open-main();
     callback close-widget();
     callback start-drag();
+    // The collapsed button was clicked.
+    callback expand();
 
     // Size of the collapsed button.
     out property <length> handle: 40px;
@@ -2162,10 +2164,23 @@ export component SoundboardWidget inherits Window {
             font-size: 17px;
             color: root.any-playing ? Palette.good : root.running ? Palette.text : Palette.text-dim;
         }
+        // Click opens the widget; pressing and moving drags the button.
         handle-touch := TouchArea {
+            property <bool> dragging;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    self.dragging = false;
+                }
+            }
+            moved => {
+                if (!self.dragging && self.pressed && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                    self.dragging = true;
                     root.start-drag();
+                }
+            }
+            clicked => {
+                if (!self.dragging) {
+                    root.expand();
                 }
             }
         }

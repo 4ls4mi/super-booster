@@ -155,6 +155,31 @@ pub fn cursor_over(window: &slint::Window, margin: i32) -> bool {
     }
 }
 
+/// Work area of the monitor nearest a point (physical pixels).
+pub fn work_area_at(x: i32, y: i32) -> RECT {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        info.rcWork
+    }
+}
+
+/// Moves a `w` x `h` rectangle at (x, y) the least needed to fit inside the
+/// work area of the monitor nearest its centre. Too big to fit: its top-left
+/// corner stays visible.
+pub fn fit_on_screen(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let work = work_area_at(x + w / 2, y + h / 2);
+    let fit = |pos: i32, size: i32, low: i32, high: i32| pos.min(high - size).max(low);
+    (fit(x, w, work.left, work.right), fit(y, h, work.top, work.bottom))
+}
+
+/// Whether the left mouse button is held (for example while dragging a window).
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+
 /// Work area of the monitor showing most of the window (physical pixels).
 pub fn work_area_of(window: &slint::Window) -> RECT {
     let Some(h) = hwnd(window) else { return primary_work_area() };

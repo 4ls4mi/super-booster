@@ -77,6 +77,10 @@ struct App {
     widget_shrunk: Cell<Option<(bool, bool)>>,
     /// When the mouse left the widget.
     widget_left_at: Cell<Option<std::time::Instant>>,
+    /// Where the collapsed button sat (and which corner of the open widget it
+    /// marks), so shrinking puts it back there even if the open widget had to
+    /// move to fit on screen. Forgotten when the open widget is dragged.
+    widget_button: Cell<Option<(PhysicalPosition, (bool, bool))>>,
     /// Files and folders dropped on a window, added on the next tick.
     dropped: RefCell<Vec<std::path::PathBuf>>,
 }
@@ -625,11 +629,24 @@ impl App {
             // Open in full next time it is shown.
             self.widget_shrunk.set(None);
             self.widget_left_at.set(None);
+            self.widget_button.set(None);
             self.widget.set_collapsed(false);
             return;
         }
         self.widget.show().ok();
         if placed && platform::on_screen(x + 40, y + 20) {
+            let (w, h) = self.widget_open_size();
+            // The saved spot is where the open widget would be with the button
+            // in its corner: remember that button, then fit the widget.
+            let work = platform::work_area_at(x + w / 2, y + h / 2);
+            let corner = (x + w / 2 > (work.left + work.right) / 2, y + h / 2 > (work.top + work.bottom) / 2);
+            let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
+            let bx = if corner.0 { x + w - handle } else { x };
+            let by = if corner.1 { y + h - handle } else { y };
+            if platform::on_screen(bx + handle / 2, by + handle / 2) {
+                self.widget_button.set(Some((PhysicalPosition::new(bx, by), corner)));
+            }
+            let (x, y) = platform::fit_on_screen(x, y, w, h);
             window.set_position(PhysicalPosition::new(x, y));
         } else {
             let work = platform::primary_work_area();
@@ -757,6 +774,7 @@ impl App {
         if window.is_visible() {
             platform::keep_floating_tool(window);
             self.auto_hide_widget();
+            self.keep_widget_on_screen();
             let (x, y) = self.widget_open_position();
             self.board.borrow_mut().set_widget_position(x, y);
             self.widget.set_running(audio_core::soundboard::is_running());
@@ -780,8 +798,41 @@ impl App {
         (if right { p.x + handle - w } else { p.x }, if bottom { p.y + handle - h } else { p.y })
     }
 
-    /// Shrinks the widget to its button a moment after the mouse leaves, and
-    /// opens it again as soon as the mouse is back over the button.
+    /// Pulls the open widget back inside the screen when it grew past an edge
+    /// (more sounds, wider tiles, the settings rows) or was left partly off it.
+    /// Not while the mouse button is held, so dragging it is never fought.
+    fn keep_widget_on_screen(&self) {
+        if self.widget_shrunk.get().is_some() || platform::left_button_down() {
+            return;
+        }
+        let window = self.widget.window();
+        let p = window.position();
+        let (w, h) = self.widget_open_size();
+        let (x, y) = platform::fit_on_screen(p.x, p.y, w, h);
+        if (x, y) != (p.x, p.y) {
+            window.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    /// Opens the widget from its button (a click on it, or auto-shrink was
+    /// turned off). The button's spot is remembered for when it shrinks again.
+    fn expand_widget(&self) {
+        let Some(corner) = self.widget_shrunk.get() else { return };
+        let window = self.widget.window();
+        let (x, y) = self.widget_open_position();
+        let (w, h) = self.widget_open_size();
+        let (x, y) = platform::fit_on_screen(x, y, w, h);
+        self.widget_button.set(Some((window.position(), corner)));
+        self.widget_shrunk.set(None);
+        self.widget_left_at.set(None);
+        self.widget.set_collapsed(false);
+        window.set_position(PhysicalPosition::new(x, y));
+        window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+    }
+
+    /// Shrinks the widget to its button a moment after the mouse leaves. The
+    /// button goes back where it was, or (after the open widget was dragged)
+    /// into the widget's corner nearest the screen edge.
     fn auto_hide_widget(&self) {
         let auto = self.board.borrow().s.widget.auto_hide && !self.widget.get_tuning();
         let window = self.widget.window();
@@ -794,27 +845,23 @@ impl App {
         }
         let shrunk = self.widget_shrunk.get().is_some();
         let away_long = self.widget_left_at.get().is_some_and(|t| now.duration_since(t) > Duration::from_millis(1200));
-        if shrunk && (over || !auto) {
-            let (x, y) = self.widget_open_position();
-            let (w, h) = self.widget_open_size();
-            self.widget_shrunk.set(None);
-            self.widget.set_collapsed(false);
-            window.set_position(PhysicalPosition::new(x, y));
-            window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        if shrunk && !auto {
+            self.expand_widget();
         } else if !shrunk && auto && away_long {
-            // Shrink into the corner nearest the screen edge, so the widget
-            // opens back over the same place and never off screen.
-            let p = window.position();
-            let (w, h) = self.widget_open_size();
-            let work = platform::work_area_of(window);
-            let right = p.x + w / 2 > (work.left + work.right) / 2;
-            let bottom = p.y + h / 2 > (work.top + work.bottom) / 2;
             let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
-            self.widget_shrunk.set(Some((right, bottom)));
+            let (position, corner) = self.widget_button.get().unwrap_or_else(|| {
+                let p = window.position();
+                let (w, h) = self.widget_open_size();
+                let work = platform::work_area_of(window);
+                let right = p.x + w / 2 > (work.left + work.right) / 2;
+                let bottom = p.y + h / 2 > (work.top + work.bottom) / 2;
+                let x = if right { p.x + w - handle } else { p.x };
+                let y = if bottom { p.y + h - handle } else { p.y };
+                (PhysicalPosition::new(x, y), (right, bottom))
+            });
+            self.widget_shrunk.set(Some(corner));
             self.widget.set_collapsed(true);
-            let x = if right { p.x + w - handle } else { p.x };
-            let y = if bottom { p.y + h - handle } else { p.y };
-            window.set_position(PhysicalPosition::new(x, y));
+            window.set_position(position);
             window.set_size(slint::PhysicalSize::new(handle as u32, handle as u32));
         }
     }
@@ -1116,7 +1163,14 @@ fn wire_callbacks(app: &Rc<App>) {
         a.show_main()
     });
     on_widget!(on_close_widget, |a| a.board.borrow_mut().set_widget_visible(false));
-    on_widget!(on_start_drag, |a| platform::start_drag(&a.widget));
+    on_widget!(on_start_drag, |a| {
+        // Dragging the open widget gives the button a new home: its corner.
+        if a.widget_shrunk.get().is_none() {
+            a.widget_button.set(None);
+        }
+        platform::start_drag(&a.widget)
+    });
+    on_widget!(on_expand, |a| a.expand_widget());
 
     {
         let weak = weak.clone();
@@ -1235,6 +1289,7 @@ fn main() -> Result<(), slint::PlatformError> {
         selected: Cell::new(None),
         widget_shrunk: Cell::new(None),
         widget_left_at: Cell::new(None),
+        widget_button: Cell::new(None),
         dropped: RefCell::new(Vec::new()),
     });
     app.board.borrow_mut().effect_installed = mic_effect::is_installed();
