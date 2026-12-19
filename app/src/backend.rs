@@ -389,6 +389,11 @@ impl Backend {
 
     pub fn audio_setup_issue(&self) -> String {
         if !self.s.direct_mode {
+            // Windows would quietly hand over the default microphone instead,
+            // and the user would hear their own voice through the speakers.
+            if !devices::available(&self.devices.inputs, &self.s.in_device) {
+                return "The input chosen for Device Routing Mode is unavailable. Pick another in Settings, or switch back to System Audio Boost.".into();
+            }
             return String::new();
         }
         let out = self.direct_output_id();
