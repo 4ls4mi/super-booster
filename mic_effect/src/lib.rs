@@ -14,7 +14,7 @@ mod mic_link;
 mod com;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use mic_link::{Link, Reader, Shared};
@@ -48,8 +48,29 @@ fn log(text: &str) {
 
 // ----- The effect --------------------------------------------------------------
 
+/// What a stream did since the last report (written by the audio thread,
+/// read and reset by the report thread, so the audio thread never touches files).
+#[derive(Default)]
+struct Stats {
+    frames: AtomicU64,
+    /// Frames with soundboard audio added.
+    added: AtomicU64,
+    /// Peaks as f32 bits (positive floats order like their bits).
+    input_peak: AtomicU32,
+    output_peak: AtomicU32,
+    /// Loudest soundboard sample added.
+    sound_peak: AtomicU32,
+    /// Calls while Super Booster was not running.
+    no_app: AtomicU64,
+}
+
+static STREAM_NUMBER: AtomicU32 = AtomicU32::new(0);
+
 /// The effect's state and behaviour; `com.rs` wraps it in a COM object.
 pub(crate) struct MicEffect {
+    stats: std::sync::Arc<Stats>,
+    /// Which stream this is in the log (changes on every lock).
+    stream: AtomicU32,
     channels: AtomicU32,
     rate: AtomicU32,
     locked: AtomicBool,
@@ -64,6 +85,8 @@ pub(crate) struct MicEffect {
 impl MicEffect {
     pub(crate) fn new() -> Self {
         MicEffect {
+            stats: std::sync::Arc::default(),
+            stream: AtomicU32::new(0),
             channels: AtomicU32::new(0),
             rate: AtomicU32::new(48_000),
             locked: AtomicBool::new(false),
@@ -74,6 +97,47 @@ impl MicEffect {
         }
     }
 }
+
+impl MicEffect {
+    /// Every 10 seconds while stream `number` runs and sounds play, logs what
+    /// it did, so it can be told whether the sounds reached the app that records.
+    fn start_reports(&self, number: u32) {
+        let stats = self.stats.clone();
+        let name = self.name.lock().map(|n| n.clone()).unwrap_or_default();
+        let this_stream = self as *const MicEffect as usize;
+        let _ = std::thread::Builder::new().name("mic-effect-report".into()).spawn(move || {
+            let peak = |slot: &AtomicU32| f32::from_bits(slot.swap(0, Ordering::Relaxed));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                // The effect object may be gone; only read through the shared stats.
+                let frames = stats.frames.swap(0, Ordering::Relaxed);
+                if REPORTING.lock().map(|r| r.get(&this_stream) != Some(&number)).unwrap_or(true) {
+                    return;
+                }
+                let added = stats.added.swap(0, Ordering::Relaxed);
+                let no_app = stats.no_app.swap(0, Ordering::Relaxed);
+                // Only report while sounds play, so the log keeps its history.
+                if f32::from_bits(stats.sound_peak.load(Ordering::Relaxed)) <= 0.0 {
+                    let _ = (peak(&stats.input_peak), peak(&stats.output_peak));
+                    continue;
+                }
+                log(&format!(
+                    "stream #{number} [{name}] last 10 s: {frames} frames, soundboard linked for {added}, mic peak {:.3}, soundboard peak {:.3}, sent peak {:.3}{}",
+                    peak(&stats.input_peak),
+                    peak(&stats.sound_peak),
+                    peak(&stats.output_peak),
+                    if no_app > 0 { ", Super Booster not running for part of it" } else { "" }
+                ));
+            }
+        });
+        if let Ok(mut r) = REPORTING.lock() {
+            r.insert(this_stream, number);
+        }
+    }
+}
+
+/// Streams whose report thread should keep going: effect address → stream number.
+static REPORTING: Mutex<std::collections::BTreeMap<usize, u32>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Reads a format, accepting only 32-bit float (what the audio engine uses).
 fn float_format(media: &IAudioMediaType) -> windows::core::Result<UNCOMPRESSEDAUDIOFORMAT> {
@@ -258,8 +322,11 @@ impl IAudioProcessingObjectConfiguration_Impl for MicEffect {
             reader.reset();
         }
         self.locked.store(true, Ordering::Release);
+        let number = STREAM_NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        self.stream.store(number, Ordering::Release);
+        self.start_reports(number);
         log(&format!(
-            "lock for process [{}]: {} channels at {} Hz, shared memory {}",
+            "stream #{number} lock for process [{}]: {} channels at {} Hz, shared memory {}",
             self.name.lock().map(|n| n.clone()).unwrap_or_default(),
             format.dwSamplesPerFrame,
             format.fFramesPerSecond,
@@ -269,6 +336,12 @@ impl IAudioProcessingObjectConfiguration_Impl for MicEffect {
     }
 
     fn UnlockForProcess(&self) -> windows::core::Result<()> {
+        // Ends the report thread of this stream.
+        let number = self.stream.swap(0, Ordering::AcqRel);
+        if let Ok(mut r) = REPORTING.lock() {
+            r.remove(&(self as *const MicEffect as usize));
+        }
+        log(&format!("stream #{number} unlocked (the app recording it stopped)"));
         self.locked.store(false, Ordering::Release);
         self.view.store(std::ptr::null_mut(), Ordering::Release);
         if let Ok(mut slot) = self.link.lock() {
@@ -329,8 +402,11 @@ impl IAudioProcessingObjectRT_Impl for MicEffect {
             let rate = self.rate.load(Ordering::Relaxed);
             header.effect_tick.store(now, Ordering::Relaxed);
             header.effect_rate.store(rate, Ordering::Relaxed);
+            let stats = &*self.stats;
+            stats.frames.fetch_add(frames as u64, Ordering::Relaxed);
             let Ok(mut reader) = self.reader.try_lock() else { return };
             if now.saturating_sub(header.app_tick.load(Ordering::Relaxed)) > mic_link::APP_TIMEOUT_MS {
+                stats.no_app.fetch_add(1, Ordering::Relaxed);
                 // Super Booster is not running: leave the microphone untouched.
                 reader.reset();
                 return;
@@ -346,8 +422,11 @@ impl IAudioProcessingObjectRT_Impl for MicEffect {
                 }
                 // Positive floats order the same as their bit patterns.
                 header.mic_peak.fetch_max(peak.min(4.0).to_bits(), Ordering::Relaxed);
+                stats.input_peak.fetch_max(peak.min(4.0).to_bits(), Ordering::Relaxed);
             }
+            let mut sound_peak = 0.0f32;
             let added = reader.read(shared, rate, frames, |i, left, right| {
+                sound_peak = sound_peak.max(left.abs()).max(right.abs());
                 let at = i * channels;
                 if channels == 1 {
                     buffer[at] += (left + right) * 0.5;
@@ -357,10 +436,15 @@ impl IAudioProcessingObjectRT_Impl for MicEffect {
                 }
             });
             if added {
+                let mut peak = 0.0f32;
                 for s in buffer.iter_mut() {
                     *s = soft_clip(*s);
+                    peak = peak.max(s.abs());
                 }
                 output.u32BufferFlags = BUFFER_VALID;
+                stats.added.fetch_add(frames as u64, Ordering::Relaxed);
+                stats.sound_peak.fetch_max(sound_peak.min(4.0).to_bits(), Ordering::Relaxed);
+                stats.output_peak.fetch_max(peak.min(4.0).to_bits(), Ordering::Relaxed);
             }
         }
     }
