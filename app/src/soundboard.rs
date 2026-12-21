@@ -104,11 +104,14 @@ pub struct WidgetSettings {
     pub auto_hide: bool,
     /// Page shown: "" all, "added", or an imported folder.
     pub page: String,
+    /// Where the shrunk button sits (physical pixels) and which corner of the
+    /// open widget it marks (right, bottom), so it comes back to that exact spot.
+    pub button: Option<(i32, i32, bool, bool)>,
 }
 
 impl Default for WidgetSettings {
     fn default() -> Self {
-        Self { visible: false, placed: false, x: 0, y: 0, columns: 4, tile: 64, pinned: true, auto_hide: true, page: String::new() }
+        Self { visible: false, placed: false, x: 0, y: 0, columns: 4, tile: 64, pinned: true, auto_hide: true, page: String::new(), button: None }
     }
 }
 
@@ -920,6 +923,13 @@ impl Soundboard {
         let w = &mut self.s.widget;
         if !w.placed || w.x != x || w.y != y {
             (w.placed, w.x, w.y) = (true, x, y);
+            self.save_due = Some(Instant::now() + Duration::from_millis(800));
+        }
+    }
+
+    pub fn set_widget_button(&mut self, button: Option<(i32, i32, bool, bool)>) {
+        if self.s.widget.button != button {
+            self.s.widget.button = button;
             self.save_due = Some(Instant::now() + Duration::from_millis(800));
         }
     }

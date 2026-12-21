@@ -615,10 +615,10 @@ impl App {
 
     /// Shows, places or hides the desktop widget to match the settings.
     fn sync_widget_window(&self) {
-        let (want, placed, x, y) = {
+        let (want, placed, x, y, button, auto) = {
             let board = self.board.borrow();
             let w = &board.s.widget;
-            (w.visible, w.placed, w.x, w.y)
+            (w.visible, w.placed, w.x, w.y, w.button, w.auto_hide)
         };
         let window = self.widget.window();
         if want == window.is_visible() {
@@ -633,14 +633,31 @@ impl App {
             self.widget.set_collapsed(false);
             return;
         }
+        let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
+        if let Some((bx, by, right, bottom)) = button.filter(|b| platform::on_screen(b.0 + handle / 2, b.1 + handle / 2)) {
+            // The button goes exactly where it was left; with auto-shrink on
+            // the widget starts as that button.
+            self.widget_button.set(Some((PhysicalPosition::new(bx, by), (right, bottom))));
+            if auto {
+                self.widget_shrunk.set(Some((right, bottom)));
+                self.widget.set_collapsed(true);
+                self.widget.show().ok();
+                window.set_position(PhysicalPosition::new(bx, by));
+                platform::keep_floating_tool(window);
+                return;
+            }
+        }
         self.widget.show().ok();
-        if placed && platform::on_screen(x + 40, y + 20) {
+        if placed && self.widget_button.get().is_some() {
+            let (w, h) = self.widget_open_size();
+            let (x, y) = platform::fit_on_screen(x, y, w, h);
+            window.set_position(PhysicalPosition::new(x, y));
+        } else if placed && platform::on_screen(x + 40, y + 20) {
             let (w, h) = self.widget_open_size();
             // The saved spot is where the open widget would be with the button
             // in its corner: remember that button, then fit the widget.
             let work = platform::work_area_at(x + w / 2, y + h / 2);
             let corner = (x + w / 2 > (work.left + work.right) / 2, y + h / 2 > (work.top + work.bottom) / 2);
-            let handle = (self.widget.get_handle() * window.scale_factor()).round() as i32;
             let bx = if corner.0 { x + w - handle } else { x };
             let by = if corner.1 { y + h - handle } else { y };
             if platform::on_screen(bx + handle / 2, by + handle / 2) {
@@ -776,7 +793,14 @@ impl App {
             self.auto_hide_widget();
             self.keep_widget_on_screen();
             let (x, y) = self.widget_open_position();
-            self.board.borrow_mut().set_widget_position(x, y);
+            // While shrunk the button is wherever the window is (it may have been dragged).
+            let button = match self.widget_shrunk.get() {
+                Some(corner) => Some((window.position(), corner)),
+                None => self.widget_button.get(),
+            };
+            let mut board = self.board.borrow_mut();
+            board.set_widget_position(x, y);
+            board.set_widget_button(button.map(|(p, (r, b))| (p.x, p.y, r, b)));
             self.widget.set_running(audio_core::soundboard::is_running());
         }
     }
